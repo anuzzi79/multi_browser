@@ -1,0 +1,28 @@
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  width: 100%;
+  height: 100%;
+}
+
+body {
+  font-family:
+    "Segoe UI Variable",
+    "Avenir Next",
+    "Trebuchet MS",
+    sans-serif;
+  letter-spacing: 0.01em;
+  color: #e2f2ff;
+}
+
+button,
+input {
+  font: inherit;
+}
