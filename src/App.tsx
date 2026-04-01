@@ -1,5 +1,6 @@
 import {
   type FormEvent,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
   useCallback,
@@ -12,6 +13,7 @@ import "./App.css";
 import {
   type BoardState,
   type BrowserNode,
+  type BrowserExtension,
   type NodeMode,
   DEFAULT_BOARD_STATE,
   DEFAULT_SHARED_PARTITION,
@@ -23,6 +25,7 @@ const MODE_ORDER: NodeMode[] = ["live", "snapshot", "sleep"];
 const ZOOM_MIN = 0.05;
 const ZOOM_MAX = 6;
 const FRAME_ZOOM_MAX = 3.5;
+const AUTH_AUTO_WAKE_ENABLED = false;
 
 type SavedCardSet = {
   id: string;
@@ -31,6 +34,14 @@ type SavedCardSet = {
   updatedAt: string;
   board: BoardState;
 };
+
+type NodeContextMenuState = {
+  nodeId: string;
+  x: number;
+  y: number;
+};
+
+type SelectionMode = "replace" | "add" | "subtract";
 
 type InteractionState =
   | {
@@ -41,21 +52,54 @@ type InteractionState =
       originY: number;
     }
   | {
-      type: "drag";
-      nodeId: string;
+      type: "drag-nodes";
+      nodeIds: string[];
       startX: number;
       startY: number;
-      originX: number;
-      originY: number;
+      originsByNodeId: Record<string, { x: number; y: number }>;
     }
   | {
-      type: "resize";
-      nodeId: string;
+      type: "resize-selection";
+      nodeIds: string[];
       startX: number;
       startY: number;
-      originWidth: number;
-      originHeight: number;
+      handle: "nw" | "ne" | "sw" | "se";
+      initialBounds: {
+        minX: number;
+        minY: number;
+        maxX: number;
+        maxY: number;
+        width: number;
+        height: number;
+      };
+      initialNodesById: Record<
+        string,
+        { x: number; y: number; width: number; height: number }
+      >;
+    }
+  | {
+      type: "marquee-select";
+      mode: SelectionMode;
+      baseSelectionIds: string[];
+      startWorldX: number;
+      startWorldY: number;
+      currentWorldX: number;
+      currentWorldY: number;
     };
+
+type CopiedNodeTemplate = Pick<
+  BrowserNode,
+  | "url"
+  | "requestedUrl"
+  | "resumeUrl"
+  | "width"
+  | "height"
+  | "mode"
+  | "extensions"
+> & {
+  offsetX: number;
+  offsetY: number;
+};
 
 const cloneDefaultBoard = (): BoardState => ({
   nodes: [],
@@ -70,6 +114,38 @@ const clamp = (value: number, min: number, max: number): number =>
 
 const normalizeMode = (value: unknown): NodeMode =>
   value === "snapshot" || value === "sleep" ? value : "live";
+
+const normalizeExtensions = (value: unknown): BrowserExtension[] => {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  const normalized: BrowserExtension[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") {
+      continue;
+    }
+
+    const raw = entry as Partial<BrowserExtension>;
+    if (
+      typeof raw.id !== "string" ||
+      typeof raw.name !== "string" ||
+      typeof raw.version !== "string" ||
+      typeof raw.path !== "string"
+    ) {
+      continue;
+    }
+
+    normalized.push({
+      id: raw.id,
+      name: raw.name,
+      version: raw.version,
+      path: raw.path,
+    });
+  }
+
+  return normalized;
+};
 
 const normalizeUrl = (value: string): string => {
   const trimmed = value.trim();
@@ -184,6 +260,7 @@ const normalizeBoardState = (value: unknown): BoardState => {
             zIndex: raw.zIndex,
             mode: normalizeMode(raw.mode),
             revision: isFiniteNumber(raw.revision) ? raw.revision : 0,
+            extensions: normalizeExtensions(raw.extensions),
           };
         })
         .filter((node): node is BrowserNode => node !== null)
@@ -242,6 +319,32 @@ const nextMode = (mode: NodeMode): NodeMode => {
 const getNextZIndex = (nodes: BrowserNode[]): number =>
   nodes.reduce((max, node) => Math.max(max, node.zIndex), 0) + 1;
 
+const hasIntersection = (
+  a: { minX: number; minY: number; maxX: number; maxY: number },
+  b: { minX: number; minY: number; maxX: number; maxY: number },
+): boolean =>
+  !(a.maxX < b.minX || a.minX > b.maxX || a.maxY < b.minY || a.minY > b.maxY);
+
+const normalizeRect = (
+  startX: number,
+  startY: number,
+  endX: number,
+  endY: number,
+): { minX: number; minY: number; maxX: number; maxY: number; width: number; height: number } => {
+  const minX = Math.min(startX, endX);
+  const minY = Math.min(startY, endY);
+  const maxX = Math.max(startX, endX);
+  const maxY = Math.max(startY, endY);
+  return {
+    minX,
+    minY,
+    maxX,
+    maxY,
+    width: maxX - minX,
+    height: maxY - minY,
+  };
+};
+
 type WebviewWithUrl = HTMLElement & {
   getURL?: () => string;
   canGoBack?: () => boolean;
@@ -255,9 +358,9 @@ type WebviewWithUrl = HTMLElement & {
 
 type BrowserNodeCardProps = {
   node: BrowserNode;
-  isActive: boolean;
+  isSelected: boolean;
   sharedPartition: string;
-  onFocus: (nodeId: string) => void;
+  onFocus: (nodeId: string, event: ReactPointerEvent<HTMLElement>) => void;
   onClose: (nodeId: string) => void;
   onReload: (nodeId: string) => void;
   onCycleMode: (nodeId: string) => void;
@@ -267,15 +370,16 @@ type BrowserNodeCardProps = {
     event: ReactPointerEvent<HTMLElement>,
     node: BrowserNode,
   ) => void;
-  onStartResize: (
-    event: ReactPointerEvent<HTMLDivElement>,
+  onLaunchExtension: (nodeId: string, extension: BrowserExtension) => void;
+  onOpenContextMenu: (
+    event: ReactMouseEvent<HTMLElement>,
     node: BrowserNode,
   ) => void;
 };
 
 function BrowserNodeCard({
   node,
-  isActive,
+  isSelected,
   sharedPartition,
   onFocus,
   onClose,
@@ -284,8 +388,10 @@ function BrowserNodeCard({
   onNavigate,
   onObservedUrlChange,
   onStartDrag,
-  onStartResize,
+  onLaunchExtension,
+  onOpenContextMenu,
 }: BrowserNodeCardProps) {
+  const allowPopupsAtCreation = "true" as unknown as boolean;
   const [urlInput, setUrlInput] = useState(node.url);
   const [isWebviewReady, setIsWebviewReady] = useState(false);
   const [canGoBack, setCanGoBack] = useState(false);
@@ -456,21 +562,50 @@ function BrowserNodeCard({
 
   return (
     <article
-      className={`browser-node ${isActive ? "active" : ""}`}
+      className={`browser-node ${isSelected ? "active" : ""}`}
       style={{
         width: `${node.width}px`,
         height: `${node.height}px`,
         transform: `translate(${node.x}px, ${node.y}px)`,
         zIndex: node.zIndex,
       }}
-      onPointerDown={() => onFocus(node.id)}
+      onPointerDown={(event) => {
+        if (event.button !== 0) {
+          return;
+        }
+
+        if (event.ctrlKey && event.shiftKey) {
+          return;
+        }
+
+        onFocus(node.id, event);
+      }}
     >
       <div
         className="node-toolbar"
         onPointerDown={(event) => onStartDrag(event, node)}
+        onContextMenu={(event) => onOpenContextMenu(event, node)}
       >
         <span className="drag-label">Drag</span>
         <span className="node-title">{title}</span>
+        <div className="node-extension-strip">
+          {node.extensions.length === 0 ? (
+            <span className="node-extension-empty">No ext</span>
+          ) : (
+            node.extensions.map((extension) => (
+              <button
+                type="button"
+                key={`${node.id}:${extension.path}`}
+                className="node-extension-chip"
+                title={`Apri ${extension.name} ${extension.version}`}
+                onPointerDown={(event) => event.stopPropagation()}
+                onClick={() => onLaunchExtension(node.id, extension)}
+              >
+                {extension.name}
+              </button>
+            ))
+          )}
+        </div>
         <div className="node-actions">
           <button
             type="button"
@@ -558,11 +693,18 @@ function BrowserNodeCard({
           <webview
             key={`${node.id}-${node.revision}`}
             ref={(element) => {
-              webviewRef.current = element as WebviewWithUrl | null;
+              const webview = element as WebviewWithUrl | null;
+              webviewRef.current = webview;
+
+              if (webview) {
+                webview.setAttribute("allowpopups", "true");
+              }
             }}
             data-node-id={node.id}
-            src={node.url}
+            src={node.requestedUrl || node.url}
             partition={sharedPartition}
+            allowpopups={allowPopupsAtCreation}
+            webpreferences="nativeWindowOpen=yes"
             className="node-webview"
           />
         ) : (
@@ -572,12 +714,6 @@ function BrowserNodeCard({
           </div>
         )}
       </div>
-
-      <div
-        className="resize-handle"
-        onPointerDown={(event) => onStartResize(event, node)}
-        aria-hidden="true"
-      />
     </article>
   );
 }
@@ -591,34 +727,129 @@ function App() {
   const [newNodeUrl, setNewNodeUrl] = useState("https://example.com");
   const [cardSetNameInput, setCardSetNameInput] = useState("");
   const [isCardSetMenuOpen, setIsCardSetMenuOpen] = useState(false);
+  const [nodeContextMenu, setNodeContextMenu] = useState<NodeContextMenuState | null>(
+    null,
+  );
   const [activeNodeId, setActiveNodeId] = useState<string | null>(null);
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
   const [isHydrated, setIsHydrated] = useState(false);
   const [isCardSetsHydrated, setIsCardSetsHydrated] = useState(false);
   const [isPointerInteractionActive, setIsPointerInteractionActive] =
     useState(false);
   const [isZoomGestureActive, setIsZoomGestureActive] = useState(false);
+  const [interactionKind, setInteractionKind] = useState<
+    "idle" | "pan" | "marquee" | "drag" | "resize"
+  >("idle");
+  const [marqueeRect, setMarqueeRect] = useState<{
+    minX: number;
+    minY: number;
+    width: number;
+    height: number;
+  } | null>(null);
 
   const boardElementRef = useRef<HTMLDivElement | null>(null);
   const cardSetMenuRef = useRef<HTMLDivElement | null>(null);
+  const nodeContextMenuRef = useRef<HTMLDivElement | null>(null);
   const boardStateRef = useRef(board);
   const interactionRef = useRef<InteractionState | null>(null);
   const saveTimeoutRef = useRef<number | null>(null);
+  const loadedExtensionsKeyRef = useRef("");
   const authRetryStateRef = useRef<
     Map<string, { lastAttemptAt: number; attempts: number }>
   >(new Map());
-  const copiedNodeRef = useRef<
-    Pick<
-      BrowserNode,
-      "url" | "requestedUrl" | "resumeUrl" | "width" | "height" | "mode"
-    > | null
-  >(null);
+  const copiedNodesRef = useRef<CopiedNodeTemplate[] | null>(null);
 
   useEffect(() => {
     boardStateRef.current = board;
   }, [board]);
 
+  const normalizeSelectionIds = useCallback(
+    (ids: string[], nodes: BrowserNode[]): string[] => {
+      const existing = new Set(nodes.map((node) => node.id));
+      const deduped: string[] = [];
+      for (const id of ids) {
+        if (!existing.has(id) || deduped.includes(id)) {
+          continue;
+        }
+        deduped.push(id);
+      }
+      return deduped;
+    },
+    [],
+  );
+
+  const commitSelection = useCallback(
+    (nextIds: string[]) => {
+      const normalized = normalizeSelectionIds(nextIds, boardStateRef.current.nodes);
+      setSelectedNodeIds(normalized);
+      setActiveNodeId(normalized.length > 0 ? normalized[normalized.length - 1] : null);
+      return normalized;
+    },
+    [normalizeSelectionIds],
+  );
+
+  const updateSelectionWithMode = useCallback(
+    (baseIds: string[], hitIds: string[], mode: SelectionMode): string[] => {
+      const base = new Set(baseIds);
+      const hits = new Set(hitIds);
+
+      if (mode === "replace") {
+        return [...hits];
+      }
+
+      if (mode === "add") {
+        const merged = [...base];
+        for (const id of hits) {
+          if (!base.has(id)) {
+            merged.push(id);
+          }
+        }
+        return merged;
+      }
+
+      return [...base].filter((id) => !hits.has(id));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setSelectedNodeIds((previous) =>
+      normalizeSelectionIds(previous, board.nodes),
+    );
+  }, [board.nodes, normalizeSelectionIds]);
+
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        (event.key === "Delete" || event.key === "Backspace") &&
+        !isEditableTarget(event.target)
+      ) {
+        const idsToDelete =
+          selectedNodeIds.length > 0
+            ? selectedNodeIds
+            : activeNodeId
+              ? [activeNodeId]
+              : [];
+
+        if (idsToDelete.length === 0) {
+          return;
+        }
+
+        event.preventDefault();
+        const toDelete = new Set(idsToDelete);
+        authRetryStateRef.current.forEach((_value, key) => {
+          if (toDelete.has(key)) {
+            authRetryStateRef.current.delete(key);
+          }
+        });
+        setBoard((previous) => ({
+          ...previous,
+          nodes: previous.nodes.filter((node) => !toDelete.has(node.id)),
+        }));
+        commitSelection([]);
+        return;
+      }
+
       const isCopyPasteCombo = event.ctrlKey || event.metaKey;
       if (!isCopyPasteCombo || isEditableTarget(event.target)) {
         return;
@@ -626,39 +857,60 @@ function App() {
 
       const key = event.key.toLowerCase();
       if (key === "c") {
-        if (!activeNodeId) {
+        const idsToCopy =
+          selectedNodeIds.length > 0
+            ? selectedNodeIds
+            : activeNodeId
+              ? [activeNodeId]
+              : [];
+
+        if (idsToCopy.length === 0) {
           return;
         }
 
-        const node = boardStateRef.current.nodes.find(
-          (candidate) => candidate.id === activeNodeId,
+        const nodesToCopy = boardStateRef.current.nodes.filter((candidate) =>
+          idsToCopy.includes(candidate.id),
         );
-        if (!node) {
+        if (nodesToCopy.length === 0) {
           return;
         }
 
-        copiedNodeRef.current = {
-          url: node.url,
-          requestedUrl: node.requestedUrl,
-          resumeUrl: node.resumeUrl,
-          width: node.width,
-          height: node.height,
-          mode: node.mode,
-        };
+        const minX = Math.min(...nodesToCopy.map((node) => node.x));
+        const minY = Math.min(...nodesToCopy.map((node) => node.y));
+
+        copiedNodesRef.current = nodesToCopy
+          .sort((a, b) => a.zIndex - b.zIndex)
+          .map((node) => ({
+            url: node.url,
+            requestedUrl: node.requestedUrl,
+            resumeUrl: node.resumeUrl,
+            width: node.width,
+            height: node.height,
+            mode: node.mode,
+            extensions: node.extensions.map((extension) => ({ ...extension })),
+            offsetX: node.x - minX,
+            offsetY: node.y - minY,
+          }));
+
         event.preventDefault();
         return;
       }
 
       if (key === "v") {
-        const copied = copiedNodeRef.current;
-        if (!copied) {
+        const copied = copiedNodesRef.current;
+        if (!copied || copied.length === 0) {
           return;
         }
 
         event.preventDefault();
-        let newNodeId = "";
+        const newNodeIds: string[] = [];
         setBoard((previous) => {
-          const sourceNode = activeNodeId
+          const sourceNode =
+            selectedNodeIds.length > 0
+              ? previous.nodes.find(
+                  (node) => node.id === selectedNodeIds[selectedNodeIds.length - 1],
+                )
+              : activeNodeId
             ? previous.nodes.find((node) => node.id === activeNodeId)
             : undefined;
 
@@ -666,29 +918,37 @@ function App() {
           const fallbackX = (180 - previous.viewport.x) / scale;
           const fallbackY = (180 - previous.viewport.y) / scale;
 
-          newNodeId = crypto.randomUUID();
-          const nextNode: BrowserNode = {
-            id: newNodeId,
-            url: copied.url,
-            requestedUrl: copied.requestedUrl,
-            resumeUrl: copied.resumeUrl,
-            x: (sourceNode?.x ?? fallbackX) + 44,
-            y: (sourceNode?.y ?? fallbackY) + 44,
-            width: copied.width,
-            height: copied.height,
-            zIndex: getNextZIndex(previous.nodes),
-            mode: copied.mode,
-            revision: 0,
-          };
+          const anchorX = sourceNode?.x ?? fallbackX;
+          const anchorY = sourceNode?.y ?? fallbackY;
+          const baseZIndex = getNextZIndex(previous.nodes);
+
+          const nextNodes = copied.map((template, index) => {
+            const id = crypto.randomUUID();
+            newNodeIds.push(id);
+            return {
+              id,
+              url: template.url,
+              requestedUrl: template.requestedUrl,
+              resumeUrl: template.resumeUrl,
+              x: anchorX + template.offsetX + 44,
+              y: anchorY + template.offsetY + 44,
+              width: template.width,
+              height: template.height,
+              zIndex: baseZIndex + index,
+              mode: template.mode,
+              revision: 0,
+              extensions: template.extensions.map((extension) => ({ ...extension })),
+            } satisfies BrowserNode;
+          });
 
           return {
             ...previous,
-            nodes: [...previous.nodes, nextNode],
+            nodes: [...previous.nodes, ...nextNodes],
           };
         });
 
-        if (newNodeId) {
-          setActiveNodeId(newNodeId);
+        if (newNodeIds.length > 0) {
+          commitSelection(newNodeIds);
         }
       }
     };
@@ -697,7 +957,7 @@ function App() {
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [activeNodeId]);
+  }, [activeNodeId, commitSelection, selectedNodeIds]);
 
   const snapshotBoardWithCurrentWebviewUrls = useCallback(
     (state: BoardState, captureAsResume: boolean) => {
@@ -872,6 +1132,45 @@ function App() {
     };
   }, [cardSets, isCardSetsHydrated, persistCardSets]);
 
+  const extensionPaths = useMemo(
+    () =>
+      Array.from(
+        new Set(
+          board.nodes
+            .flatMap((node) => node.extensions.map((extension) => extension.path))
+            .map((entry) => entry.trim())
+            .filter((entry) => entry.length > 0),
+        ),
+      ).sort(),
+    [board.nodes],
+  );
+
+  const extensionPathsKey = useMemo(
+    () => extensionPaths.join("||"),
+    [extensionPaths],
+  );
+
+  useEffect(() => {
+    if (!isHydrated || !window.boardApi?.loadNodeExtensionsForPartition) {
+      return;
+    }
+
+    if (extensionPaths.length === 0) {
+      loadedExtensionsKeyRef.current = "";
+      return;
+    }
+
+    if (loadedExtensionsKeyRef.current === extensionPathsKey) {
+      return;
+    }
+    loadedExtensionsKeyRef.current = extensionPathsKey;
+
+    void window.boardApi.loadNodeExtensionsForPartition({
+      partition: sharedPartition,
+      paths: extensionPaths,
+    });
+  }, [extensionPaths, extensionPathsKey, isHydrated, sharedPartition]);
+
   useEffect(() => {
     if (!window.boardApi?.onSharedSessionCookieChanged) {
       return;
@@ -885,6 +1184,10 @@ function App() {
 
         const normalizedDomain = domain.trim().toLowerCase();
         if (!normalizedDomain) {
+          return;
+        }
+
+        if (!AUTH_AUTO_WAKE_ENABLED) {
           return;
         }
 
@@ -1028,57 +1331,88 @@ function App() {
   }, [isCardSetMenuOpen]);
 
   useEffect(() => {
-    const onGlobalPointerDown = (event: PointerEvent) => {
-      const isUniversalDragButton = event.button === 0 || event.button === 1;
-      if (!isUniversalDragButton || !event.ctrlKey || !event.shiftKey) {
+    if (!nodeContextMenu) {
+      return;
+    }
+
+    const closeMenu = () => {
+      setNodeContextMenu(null);
+    };
+
+    const onWindowPointerDown = (event: PointerEvent) => {
+      const menuElement = nodeContextMenuRef.current;
+      const path = event.composedPath();
+      if (!menuElement || path.includes(menuElement)) {
         return;
       }
+      closeMenu();
+    };
 
-      const boardRect = boardElementRef.current?.getBoundingClientRect();
-      if (!boardRect) {
-        return;
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeMenu();
+      }
+    };
+
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [nodeContextMenu]);
+
+  const getWorldPointFromClient = useCallback((clientX: number, clientY: number) => {
+    const boardRect = boardElementRef.current?.getBoundingClientRect();
+    if (!boardRect) {
+      return null;
+    }
+
+    const scale = boardStateRef.current.viewport.scale;
+    return {
+      x: (clientX - boardRect.left - boardStateRef.current.viewport.x) / scale,
+      y: (clientY - boardRect.top - boardStateRef.current.viewport.y) / scale,
+    };
+  }, []);
+
+  const getSelectionBoundsForIds = useCallback(
+    (nodes: BrowserNode[], ids: string[]) => {
+      const selected = nodes.filter((node) => ids.includes(node.id));
+      if (selected.length === 0) {
+        return null;
       }
 
-      const isInsideBoard =
-        event.clientX >= boardRect.left &&
-        event.clientX <= boardRect.right &&
-        event.clientY >= boardRect.top &&
-        event.clientY <= boardRect.bottom;
-
-      if (!isInsideBoard) {
-        return;
-      }
-
-      event.preventDefault();
-      event.stopPropagation();
-      setIsPointerInteractionActive(true);
-      setActiveNodeId(null);
-      interactionRef.current = {
-        type: "pan",
-        startX: event.clientX,
-        startY: event.clientY,
-        originX: boardStateRef.current.viewport.x,
-        originY: boardStateRef.current.viewport.y,
+      const minX = Math.min(...selected.map((node) => node.x));
+      const minY = Math.min(...selected.map((node) => node.y));
+      const maxX = Math.max(...selected.map((node) => node.x + node.width));
+      const maxY = Math.max(...selected.map((node) => node.y + node.height));
+      return {
+        minX,
+        minY,
+        maxX,
+        maxY,
+        width: maxX - minX,
+        height: maxY - minY,
       };
-    };
+    },
+    [],
+  );
 
-    const onAuxClick = (event: MouseEvent) => {
-      if (event.button === 1 && event.ctrlKey && event.shiftKey) {
-        event.preventDefault();
-      }
-    };
+  const selectionBounds = useMemo(
+    () => getSelectionBoundsForIds(board.nodes, selectedNodeIds),
+    [board.nodes, getSelectionBoundsForIds, selectedNodeIds],
+  );
 
+  useEffect(() => {
     const onPointerMove = (event: PointerEvent) => {
       const interaction = interactionRef.current;
       if (!interaction) {
         return;
       }
 
-      const scale = boardStateRef.current.viewport.scale;
-      const dx = event.clientX - interaction.startX;
-      const dy = event.clientY - interaction.startY;
-
       if (interaction.type === "pan") {
+        const dx = event.clientX - interaction.startX;
+        const dy = event.clientY - interaction.startY;
         setBoard((previous) => ({
           ...previous,
           viewport: {
@@ -1090,15 +1424,18 @@ function App() {
         return;
       }
 
-      if (interaction.type === "drag") {
+      if (interaction.type === "drag-nodes") {
+        const scale = boardStateRef.current.viewport.scale;
+        const dx = event.clientX - interaction.startX;
+        const dy = event.clientY - interaction.startY;
         setBoard((previous) => ({
           ...previous,
           nodes: previous.nodes.map((node) =>
-            node.id === interaction.nodeId
+            interaction.nodeIds.includes(node.id)
               ? {
                   ...node,
-                  x: interaction.originX + dx / scale,
-                  y: interaction.originY + dy / scale,
+                  x: (interaction.originsByNodeId[node.id]?.x ?? node.x) + dx / scale,
+                  y: (interaction.originsByNodeId[node.id]?.y ?? node.y) + dy / scale,
                 }
               : node,
           ),
@@ -1106,44 +1443,152 @@ function App() {
         return;
       }
 
+      if (interaction.type === "marquee-select") {
+        const point = getWorldPointFromClient(event.clientX, event.clientY);
+        if (!point) {
+          return;
+        }
+
+        interaction.currentWorldX = point.x;
+        interaction.currentWorldY = point.y;
+        setInteractionKind("marquee");
+        const previewRect = normalizeRect(
+          interaction.startWorldX,
+          interaction.startWorldY,
+          interaction.currentWorldX,
+          interaction.currentWorldY,
+        );
+        setMarqueeRect({
+          minX: previewRect.minX,
+          minY: previewRect.minY,
+          width: previewRect.width,
+          height: previewRect.height,
+        });
+        return;
+      }
+
+      const scale = boardStateRef.current.viewport.scale;
+      const dx = event.clientX - interaction.startX;
+      const dy = event.clientY - interaction.startY;
+      const worldDx = dx / scale;
+      const worldDy = dy / scale;
+      let nextMinX = interaction.initialBounds.minX;
+      let nextMaxX = interaction.initialBounds.maxX;
+      let nextMinY = interaction.initialBounds.minY;
+      let nextMaxY = interaction.initialBounds.maxY;
+
+      if (interaction.handle.includes("w")) {
+        nextMinX = interaction.initialBounds.minX + worldDx;
+      } else {
+        nextMaxX = interaction.initialBounds.maxX + worldDx;
+      }
+
+      if (interaction.handle.includes("n")) {
+        nextMinY = interaction.initialBounds.minY + worldDy;
+      } else {
+        nextMaxY = interaction.initialBounds.maxY + worldDy;
+      }
+
+      const minGroupWidth = 120;
+      const minGroupHeight = 90;
+      if (nextMaxX - nextMinX < minGroupWidth) {
+        if (interaction.handle.includes("w")) {
+          nextMinX = nextMaxX - minGroupWidth;
+        } else {
+          nextMaxX = nextMinX + minGroupWidth;
+        }
+      }
+      if (nextMaxY - nextMinY < minGroupHeight) {
+        if (interaction.handle.includes("n")) {
+          nextMinY = nextMaxY - minGroupHeight;
+        } else {
+          nextMaxY = nextMinY + minGroupHeight;
+        }
+      }
+
+      const nextWidth = Math.max(1, nextMaxX - nextMinX);
+      const nextHeight = Math.max(1, nextMaxY - nextMinY);
+      const scaleX = nextWidth / Math.max(1, interaction.initialBounds.width);
+      const scaleY = nextHeight / Math.max(1, interaction.initialBounds.height);
+
       setBoard((previous) => ({
         ...previous,
-        nodes: previous.nodes.map((node) =>
-          node.id === interaction.nodeId
-            ? {
-                ...node,
-                width: clamp(interaction.originWidth + dx / scale, 280, 1800),
-                height: clamp(
-                  interaction.originHeight + dy / scale,
-                  180,
-                  1300,
-                ),
-              }
-            : node,
-        ),
+        nodes: previous.nodes.map((node) => {
+          if (!interaction.nodeIds.includes(node.id)) {
+            return node;
+          }
+
+          const snapshot = interaction.initialNodesById[node.id];
+          if (!snapshot) {
+            return node;
+          }
+
+          const relX = snapshot.x - interaction.initialBounds.minX;
+          const relY = snapshot.y - interaction.initialBounds.minY;
+          return {
+            ...node,
+            x: nextMinX + relX * scaleX,
+            y: nextMinY + relY * scaleY,
+            width: clamp(snapshot.width * scaleX, 280, 1800),
+            height: clamp(snapshot.height * scaleY, 180, 1300),
+          };
+        }),
       }));
     };
 
     const onPointerUp = () => {
+      const interaction = interactionRef.current;
+      if (interaction?.type === "marquee-select") {
+        const rect = normalizeRect(
+          interaction.startWorldX,
+          interaction.startWorldY,
+          interaction.currentWorldX,
+          interaction.currentWorldY,
+        );
+
+        const hitIds = boardStateRef.current.nodes
+          .filter((node) =>
+            hasIntersection(
+              rect,
+              {
+                minX: node.x,
+                minY: node.y,
+                maxX: node.x + node.width,
+                maxY: node.y + node.height,
+              },
+            ),
+          )
+          .map((node) => node.id);
+
+        const merged = updateSelectionWithMode(
+          interaction.baseSelectionIds,
+          hitIds,
+          interaction.mode,
+        );
+        commitSelection(merged);
+      }
+
       interactionRef.current = null;
       setIsPointerInteractionActive(false);
+      setInteractionKind("idle");
+      setMarqueeRect(null);
     };
 
-    window.addEventListener("pointerdown", onGlobalPointerDown, true);
-    window.addEventListener("auxclick", onAuxClick, true);
     window.addEventListener("pointermove", onPointerMove);
     window.addEventListener("pointerup", onPointerUp);
 
     return () => {
-      window.removeEventListener("pointerdown", onGlobalPointerDown, true);
-      window.removeEventListener("auxclick", onAuxClick, true);
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
     };
-  }, []);
+  }, [commitSelection, getWorldPointFromClient, updateSelectionWithMode]);
 
-  const focusNode = (nodeId: string) => {
-    setActiveNodeId(nodeId);
+  const focusNode = (nodeId: string, event: ReactPointerEvent<HTMLElement>) => {
+    if (event.button !== 0) {
+      return;
+    }
+
+    commitSelection([nodeId]);
     setBoard((previous) => {
       const nextZIndex = getNextZIndex(previous.nodes);
       return {
@@ -1164,36 +1609,94 @@ function App() {
     }
     event.preventDefault();
     event.stopPropagation();
-    setIsPointerInteractionActive(true);
-    focusNode(node.id);
-    interactionRef.current = {
-      type: "drag",
-      nodeId: node.id,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: node.x,
-      originY: node.y,
-    };
-  };
-
-  const startResizeNode = (
-    event: ReactPointerEvent<HTMLDivElement>,
-    node: BrowserNode,
-  ) => {
-    if (event.button !== 0) {
+    if (event.ctrlKey && event.shiftKey) {
       return;
     }
-    event.preventDefault();
-    event.stopPropagation();
+
+    const dragNodeIds = selectedNodeIds.includes(node.id)
+      ? selectedNodeIds
+      : [node.id];
+    commitSelection(dragNodeIds);
+
+    const originsByNodeId: Record<string, { x: number; y: number }> = {};
+    for (const candidate of boardStateRef.current.nodes) {
+      if (dragNodeIds.includes(candidate.id)) {
+        originsByNodeId[candidate.id] = { x: candidate.x, y: candidate.y };
+      }
+    }
+
+    setInteractionKind("drag");
     setIsPointerInteractionActive(true);
-    focusNode(node.id);
     interactionRef.current = {
-      type: "resize",
-      nodeId: node.id,
+      type: "drag-nodes",
+      nodeIds: dragNodeIds,
       startX: event.clientX,
       startY: event.clientY,
-      originWidth: node.width,
-      originHeight: node.height,
+      originsByNodeId,
+    };
+
+    setBoard((previous) => {
+      const orderedSelected = previous.nodes
+        .filter((candidate) => dragNodeIds.includes(candidate.id))
+        .sort((a, b) => a.zIndex - b.zIndex);
+      if (orderedSelected.length === 0) {
+        return previous;
+      }
+
+      const baseZIndex = getNextZIndex(previous.nodes);
+      const zIndexById = new Map<string, number>();
+      for (const [index, selectedNode] of orderedSelected.entries()) {
+        zIndexById.set(selectedNode.id, baseZIndex + index);
+      }
+
+      return {
+        ...previous,
+        nodes: previous.nodes.map((candidate) => {
+          const nextZIndex = zIndexById.get(candidate.id);
+          return typeof nextZIndex === "number"
+            ? { ...candidate, zIndex: nextZIndex }
+            : candidate;
+        }),
+      };
+    });
+  };
+
+  const startResizeSelectionFromHandle = (
+    event: ReactPointerEvent<HTMLDivElement>,
+    handle: "nw" | "ne" | "sw" | "se",
+  ) => {
+    if (event.button !== 0 || selectedNodeIds.length === 0 || !selectionBounds) {
+      return;
+    }
+
+    event.preventDefault();
+    event.stopPropagation();
+
+    const initialNodesById: Record<
+      string,
+      { x: number; y: number; width: number; height: number }
+    > = {};
+    for (const candidate of boardStateRef.current.nodes) {
+      if (selectedNodeIds.includes(candidate.id)) {
+        initialNodesById[candidate.id] = {
+          x: candidate.x,
+          y: candidate.y,
+          width: candidate.width,
+          height: candidate.height,
+        };
+      }
+    }
+
+    setInteractionKind("resize");
+    setIsPointerInteractionActive(true);
+    interactionRef.current = {
+      type: "resize-selection",
+      nodeIds: selectedNodeIds,
+      startX: event.clientX,
+      startY: event.clientY,
+      handle,
+      initialBounds: selectionBounds,
+      initialNodesById,
     };
   };
 
@@ -1206,7 +1709,107 @@ function App() {
     if (activeNodeId === nodeId) {
       setActiveNodeId(null);
     }
+    setSelectedNodeIds((previous) => previous.filter((id) => id !== nodeId));
   };
+
+  const openNodeContextMenu = (
+    event: ReactMouseEvent<HTMLElement>,
+    node: BrowserNode,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    commitSelection([node.id]);
+    setNodeContextMenu({
+      nodeId: node.id,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  };
+
+  const installExtensionOnNode = useCallback(
+    async (nodeId: string) => {
+      setNodeContextMenu(null);
+
+      const targetNode = boardStateRef.current.nodes.find((node) => node.id === nodeId);
+      if (!targetNode || !window.boardApi?.installUnpackedExtensionForNode) {
+        return;
+      }
+
+      try {
+        const result = await window.boardApi.installUnpackedExtensionForNode({
+          nodeId,
+          partition: sharedPartition,
+          existingPaths: targetNode.extensions.map((extension) => extension.path),
+        });
+
+        if (result.cancelled) {
+          return;
+        }
+
+        if (result.error) {
+          console.error("Unpacked extension install failed", result.error);
+          return;
+        }
+
+        if (!result.extension) {
+          return;
+        }
+
+        const installed = result.extension;
+        setBoard((previous) => ({
+          ...previous,
+          nodes: previous.nodes.map((node) => {
+            if (node.id !== nodeId) {
+              return node;
+            }
+
+            const alreadyPresent = node.extensions.some(
+              (extension) => extension.path === installed.path,
+            );
+            if (alreadyPresent) {
+              return node;
+            }
+
+            return {
+              ...node,
+              extensions: [...node.extensions, installed],
+            };
+          }),
+        }));
+      } catch (error) {
+        console.error("Unable to install unpacked extension", error);
+      }
+    },
+    [sharedPartition],
+  );
+
+  const launchExtensionOnNode = useCallback(
+    async (nodeId: string, extension: BrowserExtension) => {
+      if (!window.boardApi?.launchNodeExtension) {
+        window.alert(
+          "Launcher estensione non disponibile in questa sessione. Riavvia Multi Browser (npm run dev).",
+        );
+        return;
+      }
+
+      try {
+        const result = await window.boardApi.launchNodeExtension({
+          nodeId,
+          partition: sharedPartition,
+          extensionPath: extension.path,
+          extensionId: extension.id,
+        });
+
+        if (!result.ok) {
+          window.alert(result.error ?? "Impossibile aprire l'estensione.");
+        }
+      } catch (error) {
+        console.error("Unable to launch extension", error);
+        window.alert("Impossibile aprire l'estensione.");
+      }
+    },
+    [sharedPartition],
+  );
 
   const reloadNode = (nodeId: string) => {
     setBoard((previous) => ({
@@ -1253,20 +1856,20 @@ function App() {
     }
 
     const isAuthPage = isLikelyAuthUrl(nextUrl);
-    const sourceHost = getHostname(nextUrl);
-    const sourceRoot = getRootDomain(sourceHost);
-    const now = Date.now();
+    const shouldAutoWakePeers = AUTH_AUTO_WAKE_ENABLED && !isAuthPage;
+    const sourceHost = shouldAutoWakePeers ? getHostname(nextUrl) : "";
+    const sourceRoot = shouldAutoWakePeers ? getRootDomain(sourceHost) : "";
+    const now = shouldAutoWakePeers ? Date.now() : 0;
 
     setBoard((previous) => {
       let changed = false;
       const nodes = previous.nodes.map((node) => {
         // 1) Always sync the observed node itself.
         if (node.id === nodeId) {
-          const shouldUpdateRequestedUrl =
-            !isAuthPage && node.requestedUrl !== nextUrl;
           const shouldUpdateCurrentUrl = node.url !== nextUrl;
+          const shouldUpdateResumeUrl = !isAuthPage && node.resumeUrl !== nextUrl;
 
-          if (!shouldUpdateRequestedUrl && !shouldUpdateCurrentUrl) {
+          if (!shouldUpdateCurrentUrl && !shouldUpdateResumeUrl) {
             return node;
           }
 
@@ -1278,12 +1881,12 @@ function App() {
           return {
             ...node,
             url: nextUrl,
-            requestedUrl: shouldUpdateRequestedUrl ? nextUrl : node.requestedUrl,
+            resumeUrl: shouldUpdateResumeUrl ? nextUrl : node.resumeUrl,
           };
         }
 
         // 2) If this node has just exited auth, proactively wake peers on same root domain.
-        if (isAuthPage) {
+        if (!shouldAutoWakePeers) {
           return node;
         }
 
@@ -1390,7 +1993,7 @@ function App() {
     const nextBoard = normalizeBoardState(selected.board);
     boardStateRef.current = nextBoard;
     authRetryStateRef.current.clear();
-    setActiveNodeId(null);
+    commitSelection([]);
     setBoard(nextBoard);
     setIsCardSetMenuOpen(false);
   };
@@ -1398,9 +2001,9 @@ function App() {
   const createNode = (event: FormEvent) => {
     event.preventDefault();
     const nextUrl = normalizeUrl(newNodeUrl);
+    const id = crypto.randomUUID();
 
     setBoard((previous) => {
-      const id = crypto.randomUUID();
       const scale = previous.viewport.scale;
       const worldX = (140 - previous.viewport.x) / scale;
       const worldY = (130 - previous.viewport.y) / scale;
@@ -1416,15 +2019,17 @@ function App() {
         zIndex: getNextZIndex(previous.nodes),
         mode: "live",
         revision: 0,
+        extensions: [],
       };
-
-      setActiveNodeId(id);
 
       return {
         ...previous,
         nodes: [...previous.nodes, nextNode],
       };
     });
+
+    setSelectedNodeIds([id]);
+    setActiveNodeId(id);
   };
 
   const frameAllNodes = () => {
@@ -1468,7 +2073,7 @@ function App() {
     const nextBoard = cloneDefaultBoard();
     boardStateRef.current = nextBoard;
     authRetryStateRef.current.clear();
-    setActiveNodeId(null);
+    commitSelection([]);
     setIsCardSetMenuOpen(false);
     setBoard(nextBoard);
   };
@@ -1485,18 +2090,60 @@ function App() {
   };
 
   const onBoardPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.button !== 0 || event.target !== event.currentTarget) {
+    if (event.target !== event.currentTarget) {
       return;
     }
+
+    if (event.button === 1) {
+      event.preventDefault();
+      setInteractionKind("pan");
+      setIsPointerInteractionActive(true);
+      interactionRef.current = {
+        type: "pan",
+        startX: event.clientX,
+        startY: event.clientY,
+        originX: boardStateRef.current.viewport.x,
+        originY: boardStateRef.current.viewport.y,
+      };
+      return;
+    }
+
+    if (event.button !== 0) {
+      return;
+    }
+
+    event.preventDefault();
+
+    const worldPoint = getWorldPointFromClient(event.clientX, event.clientY);
+    if (!worldPoint) {
+      return;
+    }
+
+    let mode: SelectionMode = "replace";
+    const isCtrlOrMeta = event.ctrlKey || event.metaKey;
+    if (!event.ctrlKey && !event.metaKey && event.shiftKey) {
+      mode = "add";
+    } else if (isCtrlOrMeta && !event.shiftKey) {
+      mode = "subtract";
+    }
+
+    setInteractionKind("marquee");
     setIsPointerInteractionActive(true);
-    setActiveNodeId(null);
     interactionRef.current = {
-      type: "pan",
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: boardStateRef.current.viewport.x,
-      originY: boardStateRef.current.viewport.y,
+      type: "marquee-select",
+      mode,
+      baseSelectionIds: selectedNodeIds,
+      startWorldX: worldPoint.x,
+      startWorldY: worldPoint.y,
+      currentWorldX: worldPoint.x,
+      currentWorldY: worldPoint.y,
     };
+    setMarqueeRect({
+      minX: worldPoint.x,
+      minY: worldPoint.y,
+      width: 0,
+      height: 0,
+    });
   };
 
   const onBoardWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
@@ -1546,12 +2193,16 @@ function App() {
     () => [...board.nodes].sort((a, b) => a.zIndex - b.zIndex),
     [board.nodes],
   );
+  const selectedNodeIdSet = useMemo(
+    () => new Set(selectedNodeIds),
+    [selectedNodeIds],
+  );
 
   const liveNodes = board.nodes.filter((node) => node.mode === "live").length;
 
   return (
     <main
-      className={`workspace ${isPointerInteractionActive ? "is-interacting" : ""} ${isZoomGestureActive ? "is-zoom-gesture" : ""}`}
+      className={`workspace ${isPointerInteractionActive ? "is-interacting" : ""} ${isZoomGestureActive ? "is-zoom-gesture" : ""} ${interactionKind === "pan" ? "is-panning" : ""}`}
     >
       <header className="topbar">
         <div className="brand">
@@ -1661,9 +2312,12 @@ function App() {
         </div>
 
         <div className="status">
+          <span>select: Left drag</span>
+          <span>pan: Middle (board) / Ctrl+Shift+Middle (card)</span>
           <span>zoom: Ctrl+Shift+Wheel</span>
           <span>{board.nodes.length} nodes</span>
           <span>{liveNodes} live</span>
+          <span>{selectedNodeIds.length} selected</span>
           <span>
             zoom {Math.round(board.viewport.scale * 100)}
             %
@@ -1687,7 +2341,7 @@ function App() {
             <BrowserNodeCard
               key={node.id}
               node={node}
-              isActive={activeNodeId === node.id}
+              isSelected={selectedNodeIdSet.has(node.id)}
               sharedPartition={sharedPartition}
               onFocus={focusNode}
               onClose={closeNode}
@@ -1696,11 +2350,69 @@ function App() {
               onNavigate={navigateNode}
               onObservedUrlChange={observeNodeUrlChange}
               onStartDrag={startDragNode}
-              onStartResize={startResizeNode}
+              onLaunchExtension={launchExtensionOnNode}
+              onOpenContextMenu={openNodeContextMenu}
             />
           ))}
+          {marqueeRect ? (
+            <div
+              className="selection-marquee"
+              style={{
+                transform: `translate(${marqueeRect.minX}px, ${marqueeRect.minY}px)`,
+                width: `${marqueeRect.width}px`,
+                height: `${marqueeRect.height}px`,
+              }}
+            />
+          ) : null}
+          {selectionBounds ? (
+            <div
+              className="selection-outline"
+              style={{
+                transform: `translate(${selectionBounds.minX}px, ${selectionBounds.minY}px)`,
+                width: `${selectionBounds.width}px`,
+                height: `${selectionBounds.height}px`,
+              }}
+            >
+              <div
+                className="selection-handle nw"
+                onPointerDown={(event) => startResizeSelectionFromHandle(event, "nw")}
+              />
+              <div
+                className="selection-handle ne"
+                onPointerDown={(event) => startResizeSelectionFromHandle(event, "ne")}
+              />
+              <div
+                className="selection-handle sw"
+                onPointerDown={(event) => startResizeSelectionFromHandle(event, "sw")}
+              />
+              <div
+                className="selection-handle se"
+                onPointerDown={(event) => startResizeSelectionFromHandle(event, "se")}
+              />
+            </div>
+          ) : null}
         </div>
       </section>
+      {nodeContextMenu ? (
+        <div
+          ref={nodeContextMenuRef}
+          className="node-context-menu"
+          style={{
+            left: `${nodeContextMenu.x}px`,
+            top: `${nodeContextMenu.y}px`,
+          }}
+        >
+          <button
+            type="button"
+            className="node-context-menu-item"
+            onClick={() => {
+              void installExtensionOnNode(nodeContextMenu.nodeId);
+            }}
+          >
+            Inserisci Estensione
+          </button>
+        </div>
+      ) : null}
     </main>
   );
 }

@@ -241,18 +241,45 @@
   background: rgba(8, 19, 31, 0.45);
 }
 
+.node-context-menu {
+  position: fixed;
+  z-index: 4000;
+  min-width: 180px;
+  padding: 6px;
+  border-radius: 10px;
+  border: 1px solid rgba(160, 194, 220, 0.34);
+  background: rgba(8, 20, 33, 0.98);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.35);
+}
+
+.node-context-menu-item {
+  width: 100%;
+  min-height: 32px;
+  border-radius: 7px;
+  border: 1px solid transparent;
+  text-align: left;
+  padding: 0 10px;
+  color: var(--ink);
+  background: rgba(13, 32, 52, 0.65);
+  cursor: pointer;
+}
+
+.node-context-menu-item:hover {
+  background: rgba(24, 49, 74, 0.75);
+}
+
 .board {
   position: relative;
   z-index: 1;
   overflow: hidden;
   touch-action: none;
-  cursor: grab;
+  cursor: crosshair;
   background:
     linear-gradient(rgba(112, 150, 178, 0.11) 1px, transparent 1px) 0 0 / 32px 32px,
     linear-gradient(90deg, rgba(112, 150, 178, 0.11) 1px, transparent 1px) 0 0 / 32px 32px;
 }
 
-.board:active {
+.workspace.is-panning .board {
   cursor: grabbing;
 }
 
@@ -286,7 +313,7 @@
 
 .node-toolbar {
   display: grid;
-  grid-template-columns: auto 1fr auto;
+  grid-template-columns: auto minmax(120px, 1fr) minmax(72px, 240px) auto;
   gap: 8px;
   align-items: center;
   padding: 7px 8px;
@@ -317,6 +344,53 @@
   white-space: nowrap;
   color: var(--ink-muted);
   font-size: 12px;
+}
+
+.node-extension-strip {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  min-height: 28px;
+  overflow: hidden;
+}
+
+.node-extension-chip,
+.node-extension-empty {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  border-radius: 7px;
+  border: 1px solid rgba(160, 194, 220, 0.35);
+  padding: 0 7px;
+  font-size: 11px;
+  max-width: 96px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.node-extension-chip {
+  appearance: none;
+  font: inherit;
+  line-height: 1;
+  background: rgba(17, 35, 54, 0.85);
+  color: #d9ecff;
+  cursor: pointer;
+}
+
+.node-extension-chip:hover {
+  background: rgba(27, 52, 78, 0.9);
+}
+
+.node-extension-chip:focus-visible {
+  outline: 2px solid rgba(119, 191, 255, 0.9);
+  outline-offset: 1px;
+}
+
+.node-extension-empty {
+  border-style: dashed;
+  color: var(--ink-muted);
+  background: rgba(9, 22, 36, 0.35);
 }
 
 .node-actions {
@@ -385,6 +459,56 @@
   cursor: grabbing;
 }
 
+.selection-marquee {
+  position: absolute;
+  border: 1px solid rgba(255, 158, 69, 0.95);
+  background: rgba(255, 158, 69, 0.16);
+  pointer-events: none;
+  z-index: 9990;
+}
+
+.selection-outline {
+  position: absolute;
+  border: 1px solid rgba(255, 158, 69, 0.95);
+  box-shadow: 0 0 0 1px rgba(255, 158, 69, 0.35);
+  pointer-events: none;
+  z-index: 9991;
+}
+
+.selection-handle {
+  position: absolute;
+  width: 12px;
+  height: 12px;
+  border-radius: 2px;
+  border: 1px solid rgba(10, 18, 28, 0.75);
+  background: rgba(255, 158, 69, 0.98);
+  pointer-events: auto;
+}
+
+.selection-handle.nw {
+  top: -7px;
+  left: -7px;
+  cursor: nwse-resize;
+}
+
+.selection-handle.ne {
+  top: -7px;
+  right: -7px;
+  cursor: nesw-resize;
+}
+
+.selection-handle.sw {
+  bottom: -7px;
+  left: -7px;
+  cursor: nesw-resize;
+}
+
+.selection-handle.se {
+  bottom: -7px;
+  right: -7px;
+  cursor: nwse-resize;
+}
+
 .mode-placeholder {
   height: 100%;
   display: grid;
@@ -407,18 +531,6 @@
 
 .mode-placeholder.sleep {
   background: linear-gradient(160deg, rgba(33, 33, 43, 0.8), rgba(10, 11, 16, 0.8));
-}
-
-.resize-handle {
-  position: absolute;
-  right: 4px;
-  bottom: 4px;
-  width: 14px;
-  height: 14px;
-  border-radius: 4px;
-  border: 1px solid rgba(211, 230, 246, 0.35);
-  background: rgba(211, 230, 246, 0.18);
-  cursor: nwse-resize;
 }
 
 @media (max-width: 900px) {

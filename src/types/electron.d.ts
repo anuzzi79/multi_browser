@@ -1,5 +1,5 @@
 import type * as React from "react";
-import type { BoardState } from "../board-types";
+import type { BoardState, BrowserExtension } from "../board-types";
 
 type SavedCardSet = {
   id: string;
@@ -16,6 +16,42 @@ type BoardApi = {
   getSharedPartition: () => Promise<string>;
   loadCardSets: () => Promise<SavedCardSet[]>;
   saveCardSets: (payload: SavedCardSet[]) => Promise<void>;
+  installUnpackedExtensionForNode: (payload: {
+    nodeId: string;
+    partition: string;
+    existingPaths: string[];
+  }) => Promise<{
+    cancelled: boolean;
+    extension?: BrowserExtension;
+    error?: string;
+  }>;
+  loadNodeExtensionsForPartition: (payload: {
+    partition: string;
+    paths: string[];
+  }) => Promise<
+    Array<{
+      path: string;
+      loaded: boolean;
+      extension?: BrowserExtension;
+      error?: string;
+    }>
+  >;
+  launchNodeExtension: (payload: {
+    nodeId: string;
+    partition: string;
+    extensionPath: string;
+    extensionId?: string;
+  }) => Promise<{
+    ok: boolean;
+    source?:
+      | "action-popup"
+      | "browser-action-popup"
+      | "page-action-popup"
+      | "options-ui"
+      | "options-page";
+    url?: string;
+    error?: string;
+  }>;
   onSharedSessionCookieChanged: (
     callback: (payload: {
       domain: string;

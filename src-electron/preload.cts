@@ -20,6 +20,12 @@ const boardApi = {
   saveCardSets: async (payload: unknown) => {
     await ipcRenderer.invoke("card-sets:save-all", payload);
   },
+  installUnpackedExtensionForNode: async (payload: unknown) =>
+    ipcRenderer.invoke("extensions:install-unpacked-for-node", payload),
+  loadNodeExtensionsForPartition: async (payload: unknown) =>
+    ipcRenderer.invoke("extensions:load-many", payload),
+  launchNodeExtension: async (payload: unknown) =>
+    ipcRenderer.invoke("extensions:launch-for-node", payload),
   onSharedSessionCookieChanged: (
     callback: (payload: { domain: string; cause: string; removed: boolean }) => void,
   ) => {

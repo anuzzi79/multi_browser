@@ -1,5 +1,12 @@
 export type NodeMode = "live" | "snapshot" | "sleep";
 
+export type BrowserExtension = {
+  id: string;
+  name: string;
+  version: string;
+  path: string;
+};
+
 export type BrowserNode = {
   id: string;
   url: string;
@@ -12,6 +19,7 @@ export type BrowserNode = {
   zIndex: number;
   mode: NodeMode;
   revision: number;
+  extensions: BrowserExtension[];
 };
 
 export type BoardViewport = {
