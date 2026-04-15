@@ -41,6 +41,44 @@ const boardApi = {
       ipcRenderer.off("session:cookie-changed", listener);
     };
   },
+  onOpenLinkInNewCard: (
+    callback: (payload: {
+      sourceWebContentsId: number;
+      url: string;
+      disposition: string;
+    }) => void,
+  ) => {
+    const listener = (
+      _event: unknown,
+      payload: {
+        sourceWebContentsId: number;
+        url: string;
+        disposition: string;
+      },
+    ) => {
+      callback(payload);
+    };
+
+    ipcRenderer.on("board:open-link-in-card", listener);
+    return () => {
+      ipcRenderer.off("board:open-link-in-card", listener);
+    };
+  },
+  onInputModifiersChanged: (
+    callback: (payload: { ctrlOrMeta: boolean; shift: boolean }) => void,
+  ) => {
+    const listener = (
+      _event: unknown,
+      payload: { ctrlOrMeta: boolean; shift: boolean },
+    ) => {
+      callback(payload);
+    };
+
+    ipcRenderer.on("input:modifiers-changed", listener);
+    return () => {
+      ipcRenderer.off("input:modifiers-changed", listener);
+    };
+  },
 };
 
 contextBridge.exposeInMainWorld("boardApi", boardApi);

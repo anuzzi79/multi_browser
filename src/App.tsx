@@ -2,7 +2,6 @@ import {
   type FormEvent,
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
-  type WheelEvent as ReactWheelEvent,
   useCallback,
   useEffect,
   useMemo,
@@ -14,9 +13,12 @@ import {
   type BoardState,
   type BrowserNode,
   type BrowserExtension,
+  type Environment,
+  type EnvironmentColor,
   type NodeMode,
   DEFAULT_BOARD_STATE,
   DEFAULT_SHARED_PARTITION,
+  ENVIRONMENT_COLORS,
 } from "./board-types";
 
 const LOCAL_STORAGE_KEY = "multi-browser-board-state-v1";
@@ -37,6 +39,12 @@ type SavedCardSet = {
 
 type NodeContextMenuState = {
   nodeId: string;
+  x: number;
+  y: number;
+};
+
+type CardSetItemContextMenuState = {
+  setId: string;
   x: number;
   y: number;
 };
@@ -85,6 +93,23 @@ type InteractionState =
       startWorldY: number;
       currentWorldX: number;
       currentWorldY: number;
+    }
+  | {
+      type: "drag-environment";
+      environmentId: string;
+      startX: number;
+      startY: number;
+      originX: number;
+      originY: number;
+      nodeOrigins: Record<string, { x: number; y: number }>;
+    }
+  | {
+      type: "resize-environment";
+      environmentId: string;
+      startX: number;
+      startY: number;
+      handle: "nw" | "ne" | "sw" | "se";
+      initialEnv: { x: number; y: number; width: number; height: number };
     };
 
 type CopiedNodeTemplate = Pick<
@@ -96,13 +121,21 @@ type CopiedNodeTemplate = Pick<
   | "height"
   | "mode"
   | "extensions"
+  | "environmentId"
 > & {
   offsetX: number;
   offsetY: number;
 };
 
+const getPartitionForEnvironment = (
+  environmentId: string | null,
+  sharedPartition: string,
+): string =>
+  environmentId ? `persist:env-${environmentId}` : sharedPartition;
+
 const cloneDefaultBoard = (): BoardState => ({
   nodes: [],
+  environments: [],
   viewport: { ...DEFAULT_BOARD_STATE.viewport },
 });
 
@@ -207,6 +240,26 @@ const isEditableTarget = (target: EventTarget | null): boolean => {
   );
 };
 
+const escapeCsvField = (value: string): string => {
+  const escaped = value.replace(/"/g, "\"\"");
+  return `"${escaped}"`;
+};
+
+const replaceProjectInUrl = (value: string, nextProjectId: string): string => {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return value;
+  }
+
+  let nextUrl = trimmed.replace(/\/project\/\d+/gi, `/project/${nextProjectId}`);
+  nextUrl = nextUrl.replace(/([?&](?:PID|pid)=)\d+/g, `$1${nextProjectId}`);
+  nextUrl = nextUrl.replace(
+    /([?&](?:projectId|project_id)=)\d+/gi,
+    `$1${nextProjectId}`,
+  );
+  return nextUrl;
+};
+
 const normalizeBoardState = (value: unknown): BoardState => {
   if (!value || typeof value !== "object") {
     return cloneDefaultBoard();
@@ -261,13 +314,54 @@ const normalizeBoardState = (value: unknown): BoardState => {
             mode: normalizeMode(raw.mode),
             revision: isFiniteNumber(raw.revision) ? raw.revision : 0,
             extensions: normalizeExtensions(raw.extensions),
+            environmentId:
+              typeof raw.environmentId === "string" ? raw.environmentId : null,
           };
         })
         .filter((node): node is BrowserNode => node !== null)
     : [];
 
+  const environments = Array.isArray(
+    (candidate as Record<string, unknown>).environments,
+  )
+    ? ((candidate as Record<string, unknown>).environments as unknown[])
+        .map((env): Environment | null => {
+          if (!env || typeof env !== "object") {
+            return null;
+          }
+
+          const raw = env as Partial<Environment>;
+          if (
+            typeof raw.id !== "string" ||
+            typeof raw.name !== "string" ||
+            !isFiniteNumber(raw.x) ||
+            !isFiniteNumber(raw.y) ||
+            !isFiniteNumber(raw.width) ||
+            !isFiniteNumber(raw.height) ||
+            !isFiniteNumber(raw.zIndex)
+          ) {
+            return null;
+          }
+
+          return {
+            id: raw.id,
+            name: raw.name,
+            color: ENVIRONMENT_COLORS.includes(raw.color as EnvironmentColor)
+              ? (raw.color as EnvironmentColor)
+              : "orange",
+            x: raw.x,
+            y: raw.y,
+            width: Math.max(raw.width, 200),
+            height: Math.max(raw.height, 150),
+            zIndex: raw.zIndex,
+          };
+        })
+        .filter((env): env is Environment => env !== null)
+    : [];
+
   return {
     nodes,
+    environments,
     viewport: hasViewport
       ? {
           x: viewport.x,
@@ -347,6 +441,7 @@ const normalizeRect = (
 
 type WebviewWithUrl = HTMLElement & {
   getURL?: () => string;
+  getWebContentsId?: () => number;
   canGoBack?: () => boolean;
   canGoForward?: () => boolean;
   goBack?: () => void;
@@ -359,7 +454,7 @@ type WebviewWithUrl = HTMLElement & {
 type BrowserNodeCardProps = {
   node: BrowserNode;
   isSelected: boolean;
-  sharedPartition: string;
+  partition: string;
   onFocus: (nodeId: string, event: ReactPointerEvent<HTMLElement>) => void;
   onClose: (nodeId: string) => void;
   onReload: (nodeId: string) => void;
@@ -371,6 +466,7 @@ type BrowserNodeCardProps = {
     node: BrowserNode,
   ) => void;
   onLaunchExtension: (nodeId: string, extension: BrowserExtension) => void;
+  onRegisterWebContentsId: (nodeId: string, webContentsId: number | null) => void;
   onOpenContextMenu: (
     event: ReactMouseEvent<HTMLElement>,
     node: BrowserNode,
@@ -380,7 +476,7 @@ type BrowserNodeCardProps = {
 function BrowserNodeCard({
   node,
   isSelected,
-  sharedPartition,
+  partition,
   onFocus,
   onClose,
   onReload,
@@ -389,6 +485,7 @@ function BrowserNodeCard({
   onObservedUrlChange,
   onStartDrag,
   onLaunchExtension,
+  onRegisterWebContentsId,
   onOpenContextMenu,
 }: BrowserNodeCardProps) {
   const allowPopupsAtCreation = "true" as unknown as boolean;
@@ -438,6 +535,17 @@ function BrowserNodeCard({
     const onDomReady = () => {
       isWebviewReadyRef.current = true;
       setIsWebviewReady(true);
+      try {
+        const nextWebContentsId =
+          typeof webview.getWebContentsId === "function"
+            ? webview.getWebContentsId()
+            : null;
+        if (typeof nextWebContentsId === "number") {
+          onRegisterWebContentsId(node.id, nextWebContentsId);
+        }
+      } catch {
+        onRegisterWebContentsId(node.id, null);
+      }
       syncNavigationButtons();
     };
 
@@ -478,12 +586,13 @@ function BrowserNodeCard({
       setIsWebviewReady(false);
       setCanGoBack(false);
       setCanGoForward(false);
+      onRegisterWebContentsId(node.id, null);
       webview.removeEventListener("dom-ready", onDomReady as EventListener);
       for (const eventName of navigationEvents) {
         webview.removeEventListener(eventName, syncUrl as EventListener);
       }
     };
-  }, [node.id, node.mode, node.revision, onObservedUrlChange]);
+  }, [node.id, node.mode, node.revision, onObservedUrlChange, onRegisterWebContentsId]);
 
   const title = useMemo(() => {
     try {
@@ -534,13 +643,13 @@ function BrowserNodeCard({
       return;
     }
 
-    if (typeof webview.reloadIgnoringCache === "function") {
-      webview.reloadIgnoringCache();
+    if (typeof webview.reload === "function") {
+      webview.reload();
       return;
     }
 
-    if (typeof webview.reload === "function") {
-      webview.reload();
+    if (typeof webview.reloadIgnoringCache === "function") {
+      webview.reloadIgnoringCache();
       return;
     }
 
@@ -702,7 +811,7 @@ function BrowserNodeCard({
             }}
             data-node-id={node.id}
             src={node.requestedUrl || node.url}
-            partition={sharedPartition}
+            partition={partition}
             allowpopups={allowPopupsAtCreation}
             webpreferences="nativeWindowOpen=yes"
             className="node-webview"
@@ -726,7 +835,13 @@ function App() {
   );
   const [newNodeUrl, setNewNodeUrl] = useState("https://example.com");
   const [cardSetNameInput, setCardSetNameInput] = useState("");
+  const [activeCardSetId, setActiveCardSetId] = useState<string | null>(null);
   const [isCardSetMenuOpen, setIsCardSetMenuOpen] = useState(false);
+  const [isDevToolsMenuOpen, setIsDevToolsMenuOpen] = useState(false);
+  const [isChangeProjectToolOpen, setIsChangeProjectToolOpen] = useState(false);
+  const [changeProjectInput, setChangeProjectInput] = useState("");
+  const [cardSetItemContextMenu, setCardSetItemContextMenu] =
+    useState<CardSetItemContextMenuState | null>(null);
   const [nodeContextMenu, setNodeContextMenu] = useState<NodeContextMenuState | null>(
     null,
   );
@@ -746,22 +861,69 @@ function App() {
     width: number;
     height: number;
   } | null>(null);
+  const [isBatchUrlEditorOpen, setIsBatchUrlEditorOpen] = useState(false);
+  const [batchUrlFind, setBatchUrlFind] = useState("");
+  const [batchUrlReplace, setBatchUrlReplace] = useState("");
 
   const boardElementRef = useRef<HTMLDivElement | null>(null);
   const cardSetMenuRef = useRef<HTMLDivElement | null>(null);
+  const devToolsMenuRef = useRef<HTMLDivElement | null>(null);
+  const cardSetItemContextMenuRef = useRef<HTMLDivElement | null>(null);
   const nodeContextMenuRef = useRef<HTMLDivElement | null>(null);
   const boardStateRef = useRef(board);
+  const activeCardSetIdRef = useRef<string | null>(null);
+  const autoSaveCurrentCardSetRef = useRef<(() => string | null) | null>(null);
+  const cardSetsRef = useRef(cardSets);
   const interactionRef = useRef<InteractionState | null>(null);
+  const pointerMoveFrameRef = useRef<number | null>(null);
+  const pendingPointerRef = useRef<{ clientX: number; clientY: number } | null>(
+    null,
+  );
   const saveTimeoutRef = useRef<number | null>(null);
   const loadedExtensionsKeyRef = useRef("");
   const authRetryStateRef = useRef<
     Map<string, { lastAttemptAt: number; attempts: number }>
   >(new Map());
   const copiedNodesRef = useRef<CopiedNodeTemplate[] | null>(null);
+  const nodeIdByWebContentsIdRef = useRef<Map<number, string>>(new Map());
+
 
   useEffect(() => {
     boardStateRef.current = board;
   }, [board]);
+
+  useEffect(() => {
+    cardSetsRef.current = cardSets;
+  }, [cardSets]);
+
+  useEffect(() => {
+    activeCardSetIdRef.current = activeCardSetId;
+  }, [activeCardSetId]);
+
+  const getLiveUrlsByNodeId = useCallback((): Map<string, string> => {
+    const boardElement = boardElementRef.current;
+    if (!boardElement) {
+      return new Map();
+    }
+
+    const urlsByNodeId = new Map<string, string>();
+    const webviewElements = boardElement.querySelectorAll("webview[data-node-id]");
+    for (const element of webviewElements) {
+      const nodeId = element.getAttribute("data-node-id");
+      if (!nodeId) {
+        continue;
+      }
+
+      const webview = element as WebviewWithUrl;
+      const currentUrl =
+        typeof webview.getURL === "function" ? webview.getURL().trim() : "";
+      if (currentUrl) {
+        urlsByNodeId.set(nodeId, currentUrl);
+      }
+    }
+
+    return urlsByNodeId;
+  }, []);
 
   const normalizeSelectionIds = useCallback(
     (ids: string[], nodes: BrowserNode[]): string[] => {
@@ -780,13 +942,130 @@ function App() {
 
   const commitSelection = useCallback(
     (nextIds: string[]) => {
-      const normalized = normalizeSelectionIds(nextIds, boardStateRef.current.nodes);
-      setSelectedNodeIds(normalized);
-      setActiveNodeId(normalized.length > 0 ? normalized[normalized.length - 1] : null);
-      return normalized;
+      const deduped = [...new Set(nextIds)];
+      setSelectedNodeIds(deduped);
+      setActiveNodeId(deduped.length > 0 ? deduped[deduped.length - 1] : null);
+      return deduped;
     },
-    [normalizeSelectionIds],
+    [],
   );
+
+  // Undo history
+  const undoHistoryRef = useRef<{ nodes: BrowserNode[]; environments: Environment[] }[]>([]);
+
+  const recordHistoryPoint = useCallback(() => {
+    const currentState = boardStateRef.current;
+    const history = undoHistoryRef.current;
+    
+    const last = history[history.length - 1];
+    if (last && JSON.stringify(last.nodes) === JSON.stringify(currentState.nodes) && JSON.stringify(last.environments) === JSON.stringify(currentState.environments)) {
+      return;
+    }
+
+    history.push({
+      nodes: JSON.parse(JSON.stringify(currentState.nodes)),
+      environments: JSON.parse(JSON.stringify(currentState.environments))
+    });
+
+    if (history.length > 50) {
+      history.shift();
+    }
+  }, []);
+
+  const performUndo = useCallback(() => {
+    const history = undoHistoryRef.current;
+    if (history.length === 0) return;
+
+    const lastSnapshot = history.pop();
+    if (!lastSnapshot) return;
+
+    setBoard((previous) => {
+      const restoredBoard = {
+        ...previous,
+        nodes: lastSnapshot.nodes,
+        environments: lastSnapshot.environments
+      };
+      boardStateRef.current = restoredBoard;
+      return restoredBoard;
+    });
+
+    commitSelection([]);
+  }, [commitSelection]);
+
+
+  const registerNodeWebContentsId = useCallback(
+    (nodeId: string, webContentsId: number | null) => {
+      const map = nodeIdByWebContentsIdRef.current;
+      for (const [existingWebContentsId, mappedNodeId] of map.entries()) {
+        if (mappedNodeId === nodeId) {
+          map.delete(existingWebContentsId);
+        }
+      }
+
+      if (typeof webContentsId === "number" && Number.isFinite(webContentsId)) {
+        map.set(webContentsId, nodeId);
+      }
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!window.boardApi?.onOpenLinkInNewCard) {
+      return;
+    }
+
+    const unsubscribe = window.boardApi.onOpenLinkInNewCard((payload) => {
+      if (!payload || typeof payload.url !== "string" || !payload.url.trim()) {
+        return;
+      }
+
+      const sourceNodeId =
+        typeof payload.sourceWebContentsId === "number"
+          ? nodeIdByWebContentsIdRef.current.get(payload.sourceWebContentsId)
+          : undefined;
+
+      let createdNodeId: string | null = null;
+      const targetUrl = normalizeUrl(payload.url);
+      setBoard((previous) => {
+        const sourceNode = sourceNodeId
+          ? previous.nodes.find((node) => node.id === sourceNodeId)
+          : undefined;
+        const scale = previous.viewport.scale;
+        const fallbackX = (180 - previous.viewport.x) / scale;
+        const fallbackY = (180 - previous.viewport.y) / scale;
+
+        const createdNode: BrowserNode = {
+          id: crypto.randomUUID(),
+          url: targetUrl,
+          requestedUrl: targetUrl,
+          resumeUrl: targetUrl,
+          x: (sourceNode?.x ?? fallbackX) + 44,
+          y: (sourceNode?.y ?? fallbackY) + 44,
+          width: sourceNode?.width ?? 560,
+          height: sourceNode?.height ?? 360,
+          zIndex: getNextZIndex(previous.nodes),
+          mode: "live",
+          revision: 0,
+          extensions: [],
+          environmentId: sourceNode?.environmentId ?? null,
+        };
+        createdNodeId = createdNode.id;
+
+        return {
+          ...previous,
+          nodes: [...previous.nodes, createdNode],
+        };
+      });
+
+      if (createdNodeId) {
+        commitSelection([createdNodeId]);
+      }
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, [commitSelection]);
 
   const updateSelectionWithMode = useCallback(
     (baseIds: string[], hitIds: string[], mode: SelectionMode): string[] => {
@@ -819,6 +1098,16 @@ function App() {
   }, [board.nodes, normalizeSelectionIds]);
 
   useEffect(() => {
+    const existingNodeIds = new Set(board.nodes.map((node) => node.id));
+    const map = nodeIdByWebContentsIdRef.current;
+    for (const [webContentsId, nodeId] of map.entries()) {
+      if (!existingNodeIds.has(nodeId)) {
+        map.delete(webContentsId);
+      }
+    }
+  }, [board.nodes]);
+
+  useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if (
         (event.key === "Delete" || event.key === "Backspace") &&
@@ -836,6 +1125,7 @@ function App() {
         }
 
         event.preventDefault();
+        recordHistoryPoint();
         const toDelete = new Set(idsToDelete);
         authRetryStateRef.current.forEach((_value, key) => {
           if (toDelete.has(key)) {
@@ -856,6 +1146,19 @@ function App() {
       }
 
       const key = event.key.toLowerCase();
+      if (key === "s") {
+        if (selectedNodeIds.length === 0 && activeCardSetIdRef.current) {
+          event.preventDefault();
+          const overwrittenName = autoSaveCurrentCardSetRef.current?.();
+          if (overwrittenName) {
+            window.alert(
+              `Il Card-Set "${overwrittenName}" e' stato sovrascritto.`,
+            );
+          }
+        }
+        return;
+      }
+
       if (key === "c") {
         const idsToCopy =
           selectedNodeIds.length > 0
@@ -877,17 +1180,19 @@ function App() {
 
         const minX = Math.min(...nodesToCopy.map((node) => node.x));
         const minY = Math.min(...nodesToCopy.map((node) => node.y));
+        const liveUrlsByNodeId = getLiveUrlsByNodeId();
 
         copiedNodesRef.current = nodesToCopy
           .sort((a, b) => a.zIndex - b.zIndex)
           .map((node) => ({
-            url: node.url,
-            requestedUrl: node.requestedUrl,
-            resumeUrl: node.resumeUrl,
+            url: liveUrlsByNodeId.get(node.id) ?? node.url,
+            requestedUrl: liveUrlsByNodeId.get(node.id) ?? node.requestedUrl,
+            resumeUrl: liveUrlsByNodeId.get(node.id) ?? node.resumeUrl,
             width: node.width,
             height: node.height,
             mode: node.mode,
             extensions: node.extensions.map((extension) => ({ ...extension })),
+            environmentId: node.environmentId,
             offsetX: node.x - minX,
             offsetY: node.y - minY,
           }));
@@ -903,6 +1208,8 @@ function App() {
         }
 
         event.preventDefault();
+        recordHistoryPoint();
+        
         const newNodeIds: string[] = [];
         setBoard((previous) => {
           const sourceNode =
@@ -938,6 +1245,7 @@ function App() {
               mode: template.mode,
               revision: 0,
               extensions: template.extensions.map((extension) => ({ ...extension })),
+              environmentId: template.environmentId,
             } satisfies BrowserNode;
           });
 
@@ -951,13 +1259,18 @@ function App() {
           commitSelection(newNodeIds);
         }
       }
+      
+      if (key === "z") {
+        event.preventDefault();
+        performUndo();
+      }
     };
 
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [activeNodeId, commitSelection, selectedNodeIds]);
+  }, [activeNodeId, commitSelection, getLiveUrlsByNodeId, selectedNodeIds, recordHistoryPoint, performUndo]);
 
   const snapshotBoardWithCurrentWebviewUrls = useCallback(
     (state: BoardState, captureAsResume: boolean) => {
@@ -1020,15 +1333,13 @@ function App() {
   );
 
   const persistBoard = useCallback(async (state: BoardState) => {
-    const snapshot = snapshotBoardWithCurrentWebviewUrls(state, false);
-
     if (window.boardApi) {
-      await window.boardApi.saveBoard(snapshot);
+      await window.boardApi.saveBoard(state);
       return;
     }
 
-    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(snapshot));
-  }, [snapshotBoardWithCurrentWebviewUrls]);
+    localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(state));
+  }, []);
 
   const persistCardSets = useCallback(async (sets: SavedCardSet[]) => {
     if (window.boardApi?.saveCardSets) {
@@ -1311,7 +1622,22 @@ function App() {
   }, []);
 
   useEffect(() => {
+    if (!window.boardApi?.onInputModifiersChanged) {
+      return;
+    }
+
+    const unsubscribe = window.boardApi.onInputModifiersChanged((payload) => {
+      setIsZoomGestureActive(Boolean(payload.ctrlOrMeta && payload.shift));
+    });
+
+    return () => {
+      unsubscribe();
+    };
+  }, []);
+
+  useEffect(() => {
     if (!isCardSetMenuOpen) {
+      setCardSetItemContextMenu(null);
       return;
     }
 
@@ -1329,6 +1655,72 @@ function App() {
       window.removeEventListener("pointerdown", onWindowPointerDown);
     };
   }, [isCardSetMenuOpen]);
+
+  useEffect(() => {
+    if (!isDevToolsMenuOpen) {
+      setIsChangeProjectToolOpen(false);
+      setChangeProjectInput("");
+      return;
+    }
+
+    const closeMenu = () => {
+      setIsDevToolsMenuOpen(false);
+    };
+
+    const onWindowPointerDown = (event: PointerEvent) => {
+      const menuElement = devToolsMenuRef.current;
+      const path = event.composedPath();
+      if (!menuElement || path.includes(menuElement)) {
+        return;
+      }
+      closeMenu();
+    };
+
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeMenu();
+      }
+    };
+
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [isDevToolsMenuOpen]);
+
+  useEffect(() => {
+    if (!cardSetItemContextMenu) {
+      return;
+    }
+
+    const closeMenu = () => {
+      setCardSetItemContextMenu(null);
+    };
+
+    const onWindowPointerDown = (event: PointerEvent) => {
+      const menuElement = cardSetItemContextMenuRef.current;
+      const path = event.composedPath();
+      if (!menuElement || path.includes(menuElement)) {
+        return;
+      }
+      closeMenu();
+    };
+
+    const onWindowKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        closeMenu();
+      }
+    };
+
+    window.addEventListener("pointerdown", onWindowPointerDown, true);
+    window.addEventListener("keydown", onWindowKeyDown, true);
+    return () => {
+      window.removeEventListener("pointerdown", onWindowPointerDown, true);
+      window.removeEventListener("keydown", onWindowKeyDown, true);
+    };
+  }, [cardSetItemContextMenu]);
 
   useEffect(() => {
     if (!nodeContextMenu) {
@@ -1404,15 +1796,15 @@ function App() {
   );
 
   useEffect(() => {
-    const onPointerMove = (event: PointerEvent) => {
+    const handlePointerMove = (clientX: number, clientY: number) => {
       const interaction = interactionRef.current;
       if (!interaction) {
         return;
       }
 
       if (interaction.type === "pan") {
-        const dx = event.clientX - interaction.startX;
-        const dy = event.clientY - interaction.startY;
+        const dx = clientX - interaction.startX;
+        const dy = clientY - interaction.startY;
         setBoard((previous) => ({
           ...previous,
           viewport: {
@@ -1426,8 +1818,8 @@ function App() {
 
       if (interaction.type === "drag-nodes") {
         const scale = boardStateRef.current.viewport.scale;
-        const dx = event.clientX - interaction.startX;
-        const dy = event.clientY - interaction.startY;
+        const dx = clientX - interaction.startX;
+        const dy = clientY - interaction.startY;
         setBoard((previous) => ({
           ...previous,
           nodes: previous.nodes.map((node) =>
@@ -1444,7 +1836,7 @@ function App() {
       }
 
       if (interaction.type === "marquee-select") {
-        const point = getWorldPointFromClient(event.clientX, event.clientY);
+        const point = getWorldPointFromClient(clientX, clientY);
         if (!point) {
           return;
         }
@@ -1467,9 +1859,67 @@ function App() {
         return;
       }
 
+      if (interaction.type === "drag-environment") {
+        const scale = boardStateRef.current.viewport.scale;
+        const dx = (clientX - interaction.startX) / scale;
+        const dy = (clientY - interaction.startY) / scale;
+        setBoard((previous) => ({
+          ...previous,
+          environments: previous.environments.map((env) =>
+            env.id === interaction.environmentId
+              ? { ...env, x: interaction.originX + dx, y: interaction.originY + dy }
+              : env,
+          ),
+          nodes: previous.nodes.map((node) => {
+            const origin = interaction.nodeOrigins[node.id];
+            if (!origin) {
+              return node;
+            }
+            return { ...node, x: origin.x + dx, y: origin.y + dy };
+          }),
+        }));
+        return;
+      }
+
+      if (interaction.type === "resize-environment") {
+        const scale = boardStateRef.current.viewport.scale;
+        const dx = (clientX - interaction.startX) / scale;
+        const dy = (clientY - interaction.startY) / scale;
+        const ie = interaction.initialEnv;
+
+        let nextX = ie.x;
+        let nextY = ie.y;
+        let nextW = ie.width;
+        let nextH = ie.height;
+
+        if (interaction.handle.includes("e")) {
+          nextW = Math.max(200, ie.width + dx);
+        } else {
+          nextW = Math.max(200, ie.width - dx);
+          nextX = ie.x + ie.width - nextW;
+        }
+
+        if (interaction.handle.includes("s")) {
+          nextH = Math.max(150, ie.height + dy);
+        } else {
+          nextH = Math.max(150, ie.height - dy);
+          nextY = ie.y + ie.height - nextH;
+        }
+
+        setBoard((previous) => ({
+          ...previous,
+          environments: previous.environments.map((env) =>
+            env.id === interaction.environmentId
+              ? { ...env, x: nextX, y: nextY, width: nextW, height: nextH }
+              : env,
+          ),
+        }));
+        return;
+      }
+
       const scale = boardStateRef.current.viewport.scale;
-      const dx = event.clientX - interaction.startX;
-      const dy = event.clientY - interaction.startY;
+      const dx = clientX - interaction.startX;
+      const dy = clientY - interaction.startY;
       const worldDx = dx / scale;
       const worldDy = dy / scale;
       let nextMinX = interaction.initialBounds.minX;
@@ -1536,7 +1986,39 @@ function App() {
       }));
     };
 
+    const onPointerMove = (event: PointerEvent) => {
+      pendingPointerRef.current = {
+        clientX: event.clientX,
+        clientY: event.clientY,
+      };
+
+      if (pointerMoveFrameRef.current !== null) {
+        return;
+      }
+
+      pointerMoveFrameRef.current = window.requestAnimationFrame(() => {
+        pointerMoveFrameRef.current = null;
+        const pending = pendingPointerRef.current;
+        if (!pending) {
+          return;
+        }
+        pendingPointerRef.current = null;
+        handlePointerMove(pending.clientX, pending.clientY);
+      });
+    };
+
     const onPointerUp = () => {
+      if (pointerMoveFrameRef.current !== null) {
+        window.cancelAnimationFrame(pointerMoveFrameRef.current);
+        pointerMoveFrameRef.current = null;
+      }
+
+      const pending = pendingPointerRef.current;
+      if (pending) {
+        pendingPointerRef.current = null;
+        handlePointerMove(pending.clientX, pending.clientY);
+      }
+
       const interaction = interactionRef.current;
       if (interaction?.type === "marquee-select") {
         const rect = normalizeRect(
@@ -1578,6 +2060,11 @@ function App() {
     window.addEventListener("pointerup", onPointerUp);
 
     return () => {
+      if (pointerMoveFrameRef.current !== null) {
+        window.cancelAnimationFrame(pointerMoveFrameRef.current);
+        pointerMoveFrameRef.current = null;
+      }
+      pendingPointerRef.current = null;
       window.removeEventListener("pointermove", onPointerMove);
       window.removeEventListener("pointerup", onPointerUp);
     };
@@ -1612,6 +2099,8 @@ function App() {
     if (event.ctrlKey && event.shiftKey) {
       return;
     }
+
+    recordHistoryPoint();
 
     const dragNodeIds = selectedNodeIds.includes(node.id)
       ? selectedNodeIds
@@ -1672,6 +2161,8 @@ function App() {
     event.preventDefault();
     event.stopPropagation();
 
+    recordHistoryPoint();
+
     const initialNodesById: Record<
       string,
       { x: number; y: number; width: number; height: number }
@@ -1701,6 +2192,7 @@ function App() {
   };
 
   const closeNode = (nodeId: string) => {
+    recordHistoryPoint();
     authRetryStateRef.current.delete(nodeId);
     setBoard((previous) => ({
       ...previous,
@@ -1735,10 +2227,11 @@ function App() {
         return;
       }
 
+      const nodePartition = getPartitionForEnvironment(targetNode.environmentId, sharedPartition);
       try {
         const result = await window.boardApi.installUnpackedExtensionForNode({
           nodeId,
-          partition: sharedPartition,
+          partition: nodePartition,
           existingPaths: targetNode.extensions.map((extension) => extension.path),
         });
 
@@ -1792,10 +2285,12 @@ function App() {
         return;
       }
 
+      const targetNode = boardStateRef.current.nodes.find((node) => node.id === nodeId);
+      const nodePartition = getPartitionForEnvironment(targetNode?.environmentId ?? null, sharedPartition);
       try {
         const result = await window.boardApi.launchNodeExtension({
           nodeId,
-          partition: sharedPartition,
+          partition: nodePartition,
           extensionPath: extension.path,
           extensionId: extension.id,
         });
@@ -1949,14 +2444,13 @@ function App() {
       true,
     );
     const now = new Date().toISOString();
+    const existing = cardSets.find(
+      (entry) => entry.name.toLowerCase() === name.toLowerCase(),
+    );
 
-    setCardSets((previous) => {
-      const existing = previous.find(
-        (entry) => entry.name.toLowerCase() === name.toLowerCase(),
-      );
-
-      if (existing) {
-        return previous.map((entry) =>
+    if (existing) {
+      setCardSets((previous) =>
+        previous.map((entry) =>
           entry.id === existing.id
             ? {
                 ...entry,
@@ -1965,24 +2459,135 @@ function App() {
                 board: snapshot,
               }
             : entry,
-        );
-      }
-
-      return [
+        ),
+      );
+      setActiveCardSetId(existing.id);
+    } else {
+      const createdId = crypto.randomUUID();
+      setCardSets((previous) => [
         {
-          id: crypto.randomUUID(),
+          id: createdId,
           name,
           createdAt: now,
           updatedAt: now,
           board: snapshot,
         },
         ...previous,
-      ];
-    });
+      ]);
+      setActiveCardSetId(createdId);
+    }
 
     setCardSetNameInput("");
     setIsCardSetMenuOpen(false);
   };
+
+  const autoSaveCurrentCardSet = useCallback((): string | null => {
+    const currentSetId = activeCardSetIdRef.current;
+    if (!currentSetId) {
+      return null;
+    }
+
+    const currentSet = cardSetsRef.current.find((entry) => entry.id === currentSetId);
+    if (!currentSet) {
+      return null;
+    }
+
+    const snapshot = snapshotBoardWithCurrentWebviewUrls(
+      boardStateRef.current,
+      true,
+    );
+    const now = new Date().toISOString();
+
+    setCardSets((previous) =>
+      previous.map((entry) =>
+        entry.id === currentSetId
+          ? {
+              ...entry,
+              updatedAt: now,
+              board: snapshot,
+            }
+          : entry,
+      ),
+    );
+    return currentSet.name;
+  }, [snapshotBoardWithCurrentWebviewUrls]);
+
+  useEffect(() => {
+    autoSaveCurrentCardSetRef.current = autoSaveCurrentCardSet;
+    return () => {
+      if (autoSaveCurrentCardSetRef.current === autoSaveCurrentCardSet) {
+        autoSaveCurrentCardSetRef.current = null;
+      }
+    };
+  }, [autoSaveCurrentCardSet]);
+
+  const openCardSetItemContextMenu = (
+    event: ReactMouseEvent<HTMLElement>,
+    setId: string,
+  ) => {
+    event.preventDefault();
+    event.stopPropagation();
+    setCardSetItemContextMenu({
+      setId,
+      x: event.clientX,
+      y: event.clientY,
+    });
+  };
+
+  const overwriteCardSetById = useCallback(
+    (setId: string) => {
+      const targetSet = cardSetsRef.current.find((entry) => entry.id === setId);
+      if (!targetSet) {
+        setCardSetItemContextMenu(null);
+        return;
+      }
+
+      const snapshot = snapshotBoardWithCurrentWebviewUrls(
+        boardStateRef.current,
+        true,
+      );
+      const now = new Date().toISOString();
+
+      setCardSets((previous) =>
+        previous.map((entry) =>
+          entry.id === setId
+            ? {
+                ...entry,
+                updatedAt: now,
+                board: snapshot,
+              }
+            : entry,
+        ),
+      );
+      setActiveCardSetId(setId);
+      setCardSetNameInput(targetSet.name);
+      setCardSetItemContextMenu(null);
+      window.alert(`Il Card-Set "${targetSet.name}" e' stato sovrascritto.`);
+    },
+    [snapshotBoardWithCurrentWebviewUrls],
+  );
+
+  const deleteCardSetById = useCallback(
+    (setId: string) => {
+      const targetSet = cardSetsRef.current.find((entry) => entry.id === setId);
+      if (!targetSet) {
+        setCardSetItemContextMenu(null);
+        return;
+      }
+
+      setCardSets((previous) => previous.filter((entry) => entry.id !== setId));
+      if (activeCardSetIdRef.current === setId) {
+        setActiveCardSetId(null);
+      }
+
+      if (cardSetNameInput.trim().toLowerCase() === targetSet.name.toLowerCase()) {
+        setCardSetNameInput("");
+      }
+
+      setCardSetItemContextMenu(null);
+    },
+    [cardSetNameInput],
+  );
 
   const loadCardSet = (setId: string) => {
     const selected = cardSets.find((entry) => entry.id === setId);
@@ -1995,11 +2600,14 @@ function App() {
     authRetryStateRef.current.clear();
     commitSelection([]);
     setBoard(nextBoard);
+    setCardSetNameInput(selected.name);
+    setActiveCardSetId(selected.id);
     setIsCardSetMenuOpen(false);
   };
 
   const createNode = (event: FormEvent) => {
     event.preventDefault();
+    recordHistoryPoint();
     const nextUrl = normalizeUrl(newNodeUrl);
     const id = crypto.randomUUID();
 
@@ -2020,6 +2628,7 @@ function App() {
         mode: "live",
         revision: 0,
         extensions: [],
+        environmentId: null,
       };
 
       return {
@@ -2074,6 +2683,7 @@ function App() {
     boardStateRef.current = nextBoard;
     authRetryStateRef.current.clear();
     commitSelection([]);
+    setActiveCardSetId(null);
     setIsCardSetMenuOpen(false);
     setBoard(nextBoard);
   };
@@ -2089,12 +2699,399 @@ function App() {
     }));
   };
 
-  const onBoardPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
-    if (event.target !== event.currentTarget) {
+  const createEnvironment = () => {
+    recordHistoryPoint();
+    const id = crypto.randomUUID();
+    setBoard((previous) => {
+      const scale = previous.viewport.scale;
+      const worldX = (200 - previous.viewport.x) / scale;
+      const worldY = (200 - previous.viewport.y) / scale;
+      const maxEnvZ = previous.environments.reduce(
+        (max, env) => Math.max(max, env.zIndex),
+        0,
+      );
+      const newEnv: Environment = {
+        id,
+        name: `Environment ${previous.environments.length + 1}`,
+        color: ENVIRONMENT_COLORS[previous.environments.length % ENVIRONMENT_COLORS.length],
+        x: worldX,
+        y: worldY,
+        width: 700,
+        height: 500,
+        zIndex: maxEnvZ + 1,
+      };
+      return {
+        ...previous,
+        environments: [...previous.environments, newEnv],
+      };
+    });
+  };
+
+  const deleteEnvironment = (envId: string) => {
+    recordHistoryPoint();
+    setBoard((previous) => ({
+      ...previous,
+      environments: previous.environments.filter((env) => env.id !== envId),
+      nodes: previous.nodes.filter((node) => node.environmentId !== envId),
+    }));
+  };
+
+  const renameEnvironment = (envId: string) => {
+    const env = boardStateRef.current.environments.find((e) => e.id === envId);
+    if (!env) {
+      return;
+    }
+    const nextName = window.prompt("Nome environment:", env.name);
+    if (nextName === null || !nextName.trim()) {
+      return;
+    }
+    recordHistoryPoint();
+    setBoard((previous) => ({
+      ...previous,
+      environments: previous.environments.map((e) =>
+        e.id === envId ? { ...e, name: nextName.trim() } : e,
+      ),
+    }));
+  };
+
+  const cycleEnvironmentColor = (envId: string) => {
+    setBoard((previous) => ({
+      ...previous,
+      environments: previous.environments.map((env) => {
+        if (env.id !== envId) {
+          return env;
+        }
+        const currentIndex = ENVIRONMENT_COLORS.indexOf(env.color);
+        const nextColor =
+          ENVIRONMENT_COLORS[(currentIndex + 1) % ENVIRONMENT_COLORS.length];
+        return { ...env, color: nextColor };
+      }),
+    }));
+  };
+
+  const startDragEnvironment = (
+    event: ReactPointerEvent<HTMLElement>,
+    env: Environment,
+  ) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+
+    recordHistoryPoint();
+
+    const nodeOrigins: Record<string, { x: number; y: number }> = {};
+    for (const node of boardStateRef.current.nodes) {
+      if (node.environmentId === env.id) {
+        nodeOrigins[node.id] = { x: node.x, y: node.y };
+      }
+    }
+
+    setInteractionKind("drag");
+    setIsPointerInteractionActive(true);
+    interactionRef.current = {
+      type: "drag-environment",
+      environmentId: env.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      originX: env.x,
+      originY: env.y,
+      nodeOrigins,
+    };
+  };
+
+  const startResizeEnvironment = (
+    event: ReactPointerEvent<HTMLElement>,
+    env: Environment,
+    handle: "nw" | "ne" | "sw" | "se",
+  ) => {
+    if (event.button !== 0) {
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+
+    recordHistoryPoint();
+
+    setInteractionKind("resize");
+    setIsPointerInteractionActive(true);
+    interactionRef.current = {
+      type: "resize-environment",
+      environmentId: env.id,
+      startX: event.clientX,
+      startY: event.clientY,
+      handle,
+      initialEnv: {
+        x: env.x,
+        y: env.y,
+        width: env.width,
+        height: env.height,
+      },
+    };
+  };
+
+  const addCardToEnvironment = (envId: string) => {
+    const env = boardStateRef.current.environments.find((e) => e.id === envId);
+    if (!env) {
       return;
     }
 
+    recordHistoryPoint();
+
+    const nextUrl = normalizeUrl(newNodeUrl);
+    const id = crypto.randomUUID();
+
+    setBoard((previous) => {
+      const targetEnv = previous.environments.find((e) => e.id === envId);
+      if (!targetEnv) {
+        return previous;
+      }
+
+      const nextNode: BrowserNode = {
+        id,
+        url: nextUrl,
+        requestedUrl: nextUrl,
+        resumeUrl: nextUrl,
+        x: targetEnv.x + 20,
+        y: targetEnv.y + 50,
+        width: Math.min(560, targetEnv.width - 40),
+        height: Math.min(360, targetEnv.height - 70),
+        zIndex: getNextZIndex(previous.nodes),
+        mode: "live",
+        revision: 0,
+        extensions: [],
+        environmentId: envId,
+      };
+
+      return {
+        ...previous,
+        nodes: [...previous.nodes, nextNode],
+      };
+    });
+
+    setSelectedNodeIds([id]);
+    setActiveNodeId(id);
+  };
+
+  const sortedEnvironments = useMemo(
+    () => [...board.environments].sort((a, b) => a.zIndex - b.zIndex),
+    [board.environments],
+  );
+
+  const exportCurrentBrowserSetUrlsCsv = useCallback(() => {
+    const snapshot = snapshotBoardWithCurrentWebviewUrls(
+      boardStateRef.current,
+      false,
+    );
+
+    if (snapshot.nodes.length === 0) {
+      window.alert("Nessuna browser card aperta da esportare.");
+      return;
+    }
+
+    const lines = ["node_id,url,mode"];
+    for (const node of snapshot.nodes) {
+      const nextUrl = (node.url || "").trim();
+      if (!nextUrl) {
+        continue;
+      }
+      lines.push(
+        `${escapeCsvField(node.id)},${escapeCsvField(nextUrl)},${escapeCsvField(node.mode)}`,
+      );
+    }
+
+    if (lines.length === 1) {
+      window.alert("Nessun URL valido da esportare.");
+      return;
+    }
+
+    const csvContent = lines.join("\r\n");
+    const blob = new Blob([csvContent], { type: "text/csv;charset=utf-8;" });
+    const link = document.createElement("a");
+    const objectUrl = URL.createObjectURL(blob);
+    const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+    link.href = objectUrl;
+    link.download = `browser-set-urls-${stamp}.csv`;
+    link.style.display = "none";
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(objectUrl);
+
+    setIsDevToolsMenuOpen(false);
+  }, [snapshotBoardWithCurrentWebviewUrls]);
+
+  const applyChangeProject = useCallback((applyToSelectedOnly: boolean) => {
+    const nextProjectId = changeProjectInput.trim();
+    if (!/^\d+$/.test(nextProjectId)) {
+      window.alert("Inserisci un numero progetto valido.");
+      return;
+    }
+
+    const snapshot = snapshotBoardWithCurrentWebviewUrls(
+      boardStateRef.current,
+      true,
+    );
+
+    recordHistoryPoint();
+
+    const idsToUpdate = applyToSelectedOnly ? new Set(selectedNodeIds) : new Set(snapshot.nodes.map(n => n.id));
+
+    let touchedCards = 0;
+    const nextNodes = snapshot.nodes.map((node) => {
+      if (!idsToUpdate.has(node.id)) {
+        return node;
+      }
+      
+      const nextUrl = replaceProjectInUrl(node.url, nextProjectId);
+      const nextRequestedUrl = replaceProjectInUrl(node.requestedUrl, nextProjectId);
+      const nextResumeUrl = replaceProjectInUrl(node.resumeUrl, nextProjectId);
+      const hasChange =
+        nextUrl !== node.url ||
+        nextRequestedUrl !== node.requestedUrl ||
+        nextResumeUrl !== node.resumeUrl;
+
+      if (!hasChange) {
+        return node;
+      }
+
+      touchedCards += 1;
+      return {
+        ...node,
+        url: nextUrl,
+        requestedUrl: nextRequestedUrl,
+        resumeUrl: nextResumeUrl,
+        revision: node.revision + 1,
+      };
+    });
+
+    if (touchedCards === 0) {
+      window.alert("Nessuna URL contiene un project id da sostituire.");
+      return;
+    }
+
+    const nextBoard: BoardState = {
+      ...snapshot,
+      nodes: nextNodes,
+    };
+    boardStateRef.current = nextBoard;
+    setBoard(nextBoard);
+    setIsDevToolsMenuOpen(false);
+    setIsChangeProjectToolOpen(false);
+    setChangeProjectInput("");
+    window.alert(
+      `Change project completato: ${touchedCards} card aggiornate al progetto ${nextProjectId}.`,
+    );
+  }, [changeProjectInput, snapshotBoardWithCurrentWebviewUrls, selectedNodeIds, recordHistoryPoint]);
+
+  const getSelectedNodeUrls = useCallback((): { nodeId: string; url: string }[] => {
+    const liveUrls = getLiveUrlsByNodeId();
+    const currentNodes = boardStateRef.current.nodes;
+    return selectedNodeIds
+      .map((id) => {
+        const node = currentNodes.find((n) => n.id === id);
+        if (!node) return null;
+        const liveUrl = liveUrls.get(id);
+        return { nodeId: id, url: liveUrl || node.url };
+      })
+      .filter((entry): entry is { nodeId: string; url: string } => entry !== null);
+  }, [getLiveUrlsByNodeId, selectedNodeIds]);
+
+  const findCommonSubstrings = useCallback((urls: string[]): string[] => {
+    if (urls.length < 2) return [];
+
+    // Find all substrings of the first URL that appear in ALL other URLs
+    const first = urls[0];
+    const candidates = new Map<string, number>();
+
+    // Generate substrings of reasonable length (min 4 chars to be useful)
+    for (let len = 4; len <= first.length; len++) {
+      for (let start = 0; start <= first.length - len; start++) {
+        const sub = first.substring(start, start + len);
+        if (urls.every((u) => u.includes(sub))) {
+          candidates.set(sub, len);
+        }
+      }
+    }
+
+    if (candidates.size === 0) return [];
+
+    // Keep only maximal (non-contained) substrings
+    const all = [...candidates.keys()].sort((a, b) => b.length - a.length);
+    const maximal: string[] = [];
+    for (const sub of all) {
+      if (!maximal.some((m) => m.includes(sub))) {
+        maximal.push(sub);
+      }
+    }
+
+    // Return top results, sorted by length desc
+    return maximal.slice(0, 12);
+  }, []);
+
+  const openBatchUrlEditor = useCallback(() => {
+    setBatchUrlFind("");
+    setBatchUrlReplace("");
+    setIsBatchUrlEditorOpen(true);
+  }, []);
+
+  const closeBatchUrlEditor = useCallback(() => {
+    setIsBatchUrlEditorOpen(false);
+    setBatchUrlFind("");
+    setBatchUrlReplace("");
+  }, []);
+
+  const applyBatchUrlReplace = useCallback(() => {
+    const findText = batchUrlFind;
+    if (!findText) return;
+
+    recordHistoryPoint();
+
+    const liveUrls = getLiveUrlsByNodeId();
+    const idsToUpdate = new Set(selectedNodeIds);
+
+    let touchedCount = 0;
+    setBoard((previous) => {
+      const nextNodes = previous.nodes.map((node) => {
+        if (!idsToUpdate.has(node.id)) return node;
+        const currentUrl = liveUrls.get(node.id) || node.url;
+        if (!currentUrl.includes(findText)) return node;
+
+        const nextUrl = currentUrl.replaceAll(findText, batchUrlReplace);
+        touchedCount += 1;
+        return {
+          ...node,
+          url: nextUrl,
+          requestedUrl: nextUrl,
+          resumeUrl: nextUrl,
+          revision: node.revision + 1,
+        };
+      });
+
+      return { ...previous, nodes: nextNodes };
+    });
+
+    if (touchedCount > 0) {
+      closeBatchUrlEditor();
+    }
+  }, [batchUrlFind, batchUrlReplace, closeBatchUrlEditor, getLiveUrlsByNodeId, selectedNodeIds, recordHistoryPoint]);
+
+  const onBoardPointerDown = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const targetElement =
+      event.target instanceof HTMLElement ? event.target : null;
+    const isInsideBrowserCard = Boolean(
+      targetElement?.closest(".browser-node"),
+    );
+    const isInsideEnvironment = Boolean(
+      targetElement?.closest(".environment-rect"),
+    );
+
     if (event.button === 1) {
+      if ((isInsideBrowserCard || isInsideEnvironment) && !(event.ctrlKey && event.shiftKey)) {
+        return;
+      }
+
       event.preventDefault();
       setInteractionKind("pan");
       setIsPointerInteractionActive(true);
@@ -2109,6 +3106,10 @@ function App() {
     }
 
     if (event.button !== 0) {
+      return;
+    }
+
+    if ((isInsideBrowserCard || isInsideEnvironment) && !(event.ctrlKey && event.shiftKey)) {
       return;
     }
 
@@ -2146,7 +3147,7 @@ function App() {
     });
   };
 
-  const onBoardWheel = (event: ReactWheelEvent<HTMLDivElement>) => {
+  const onBoardWheel = useCallback((event: WheelEvent) => {
     event.preventDefault();
 
     const boardRect = boardElementRef.current?.getBoundingClientRect();
@@ -2158,6 +3159,18 @@ function App() {
     const cursorY = event.clientY - boardRect.top;
 
     setBoard((previous) => {
+      // Ctrl+Shift+Alt+Wheel → horizontal scroll (wheel up = left, wheel down = right)
+      if (event.ctrlKey && event.shiftKey && event.altKey) {
+        return {
+          ...previous,
+          viewport: {
+            ...previous.viewport,
+            x: previous.viewport.x - event.deltaY,
+          },
+        };
+      }
+
+      // Ctrl+Shift+Wheel → zoom in/out
       if (event.ctrlKey && event.shiftKey) {
         const zoomFactor = event.deltaY < 0 ? 1.1 : 0.9;
         const nextScale = clamp(
@@ -2187,7 +3200,23 @@ function App() {
         },
       };
     });
-  };
+  }, []);
+
+  useEffect(() => {
+    const boardElement = boardElementRef.current;
+    if (!boardElement) {
+      return;
+    }
+
+    const handleWheel = (event: WheelEvent) => {
+      onBoardWheel(event);
+    };
+
+    boardElement.addEventListener("wheel", handleWheel, { passive: false });
+    return () => {
+      boardElement.removeEventListener("wheel", handleWheel);
+    };
+  }, [onBoardWheel]);
 
   const sortedNodes = useMemo(
     () => [...board.nodes].sort((a, b) => a.zIndex - b.zIndex),
@@ -2246,6 +3275,14 @@ function App() {
           >
             Refresh all
           </button>
+          <button
+            type="button"
+            className="ghost-btn"
+            onClick={createEnvironment}
+            title="Create a new environment (isolated browser profile)"
+          >
+            New Environment
+          </button>
         </form>
 
         <div
@@ -2255,7 +3292,10 @@ function App() {
           <button
             type="button"
             className="ghost-btn card-set-trigger"
-            onClick={() => setIsCardSetMenuOpen((open) => !open)}
+            onClick={() => {
+              setIsCardSetMenuOpen((open) => !open);
+              setIsDevToolsMenuOpen(false);
+            }}
             title="Card-set menu"
           >
             Card-Set
@@ -2295,10 +3335,18 @@ function App() {
                       <button
                         key={entry.id}
                         type="button"
-                        className="card-set-load-item"
+                        className={`card-set-load-item ${entry.id === activeCardSetId ? "is-active" : ""}`}
                         onClick={() => loadCardSet(entry.id)}
+                        onContextMenu={(event) =>
+                          openCardSetItemContextMenu(event, entry.id)
+                        }
                       >
-                        <span>{entry.name}</span>
+                        <div className="card-set-load-item-head">
+                          <span>{entry.name}</span>
+                          {entry.id === activeCardSetId ? (
+                            <span className="card-set-active-pill">In uso</span>
+                          ) : null}
+                        </div>
                         <small>
                           {new Date(entry.updatedAt).toLocaleString()}
                         </small>
@@ -2307,17 +3355,138 @@ function App() {
                   )}
                 </div>
               </div>
+              {cardSetItemContextMenu ? (
+                <div
+                  ref={cardSetItemContextMenuRef}
+                  className="card-set-item-context-menu"
+                  style={{
+                    left: `${cardSetItemContextMenu.x}px`,
+                    top: `${cardSetItemContextMenu.y}px`,
+                  }}
+                >
+                  <button
+                    type="button"
+                    className="card-set-item-context-action danger"
+                    onClick={() => deleteCardSetById(cardSetItemContextMenu.setId)}
+                  >
+                    Elimina
+                  </button>
+                  <button
+                    type="button"
+                    className="card-set-item-context-action"
+                    onClick={() => overwriteCardSetById(cardSetItemContextMenu.setId)}
+                  >
+                    Sovrascrivi
+                  </button>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+
+        <div
+          ref={devToolsMenuRef}
+          className="dev-tools-menu-wrap"
+        >
+          <button
+            type="button"
+            className="ghost-btn dev-tools-trigger"
+            onClick={() => {
+              setIsDevToolsMenuOpen((open) => !open);
+              setIsCardSetMenuOpen(false);
+              setCardSetItemContextMenu(null);
+            }}
+            title="Development tools"
+          >
+            Development tools
+          </button>
+
+          {isDevToolsMenuOpen ? (
+            <div className="dev-tools-menu">
+              <h3 className="dev-tools-title">Development tools</h3>
+
+              <div className="dev-tools-section">
+                <span className="dev-tools-label">Data extraction</span>
+                <button
+                  type="button"
+                  className="ghost-btn dev-tools-action"
+                  onClick={exportCurrentBrowserSetUrlsCsv}
+                  disabled={board.nodes.length === 0}
+                >
+                  Export URL CSV
+                </button>
+              </div>
+
+              <div className="dev-tools-section">
+                <span className="dev-tools-label">Project tools</span>
+                <button
+                  type="button"
+                  className="ghost-btn dev-tools-action"
+                  onClick={() => setIsChangeProjectToolOpen((open) => !open)}
+                  disabled={board.nodes.length === 0}
+                >
+                  change project
+                </button>
+                {isChangeProjectToolOpen ? (
+                  <div className="dev-tools-inline-row" style={{ gridTemplateColumns: "1fr", gap: "8px" }}>
+                    <input
+                      className="dev-tools-input"
+                      placeholder="Nuovo numero progetto"
+                      value={changeProjectInput}
+                      onChange={(event) => setChangeProjectInput(event.target.value)}
+                    />
+                    <div style={{ display: "flex", gap: "6px" }}>
+                      <button
+                        type="button"
+                        className="solid-btn dev-tools-apply"
+                        onClick={() => applyChangeProject(false)}
+                        disabled={!changeProjectInput.trim()}
+                        style={{ flex: 1, padding: "0 6px", fontSize: "11px" }}
+                      >
+                        A tutte
+                      </button>
+                      <button
+                        type="button"
+                        className="solid-btn dev-tools-apply"
+                        onClick={() => applyChangeProject(true)}
+                        disabled={!changeProjectInput.trim() || selectedNodeIds.length === 0}
+                        style={{ flex: 1, padding: "0 6px", fontSize: "11px" }}
+                        title="Applica solo alle card selezionate"
+                      >
+                        A selezionate
+                      </button>
+                    </div>
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="dev-tools-section">
+                <span className="dev-tools-label">Upcoming tools</span>
+                <p className="dev-tools-empty">
+                  Placeholder section for future development tools.
+                </p>
+              </div>
             </div>
           ) : null}
         </div>
 
         <div className="status">
-          <span>select: Left drag</span>
-          <span>pan: Middle (board) / Ctrl+Shift+Middle (card)</span>
-          <span>zoom: Ctrl+Shift+Wheel</span>
+          <span>{board.environments.length} env</span>
           <span>{board.nodes.length} nodes</span>
           <span>{liveNodes} live</span>
-          <span>{selectedNodeIds.length} selected</span>
+          <span style={{ display: "flex", gap: "6px", alignItems: "center" }}>
+            {selectedNodeIds.length} selected
+            {selectedNodeIds.length > 1 && (
+              <button
+                type="button"
+                className="ghost-btn"
+                style={{ minHeight: "20px", padding: "0 6px", fontSize: "10px" }}
+                onClick={openBatchUrlEditor}
+              >
+                Batch Edit URLs
+              </button>
+            )}
+          </span>
           <span>
             zoom {Math.round(board.viewport.scale * 100)}
             %
@@ -2329,7 +3498,6 @@ function App() {
         ref={boardElementRef}
         className="board"
         onPointerDown={onBoardPointerDown}
-        onWheel={onBoardWheel}
       >
         <div
           className="world"
@@ -2337,12 +3505,85 @@ function App() {
             transform: `translate(${board.viewport.x}px, ${board.viewport.y}px) scale(${board.viewport.scale})`,
           }}
         >
+          {sortedEnvironments.map((env) => (
+            <div
+              key={env.id}
+              className={`environment-rect color-${env.color}`}
+              style={{
+                transform: `translate(${env.x}px, ${env.y}px)`,
+                width: `${env.width}px`,
+                height: `${env.height}px`,
+                zIndex: env.zIndex,
+              }}
+            >
+              <div
+                className="env-toolbar"
+                onPointerDown={(e) => startDragEnvironment(e, env)}
+              >
+                <span className="env-name">{env.name}</span>
+                <div className="env-actions">
+                  <button
+                    type="button"
+                    className="env-color-btn"
+                    title="Cambia colore"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => cycleEnvironmentColor(env.id)}
+                  >
+                    {env.color === "orange" ? "\u{1F7E0}" : env.color === "azure" ? "\u{1F535}" : "\u{1F7E1}"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => renameEnvironment(env.id)}
+                    title="Rinomina"
+                  >
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost-btn danger"
+                    onPointerDown={(e) => e.stopPropagation()}
+                    onClick={() => deleteEnvironment(env.id)}
+                    title="Elimina environment e tutte le sue card"
+                  >
+                    Delete
+                  </button>
+                </div>
+              </div>
+              <button
+                type="button"
+                className="env-add-card-btn"
+                title="Aggiungi card a questo environment"
+                onPointerDown={(e) => e.stopPropagation()}
+                onClick={() => addCardToEnvironment(env.id)}
+              >
+                + Add tab
+              </button>
+              <div
+                className="env-resize-handle env-nw"
+                onPointerDown={(e) => startResizeEnvironment(e, env, "nw")}
+              />
+              <div
+                className="env-resize-handle env-ne"
+                onPointerDown={(e) => startResizeEnvironment(e, env, "ne")}
+              />
+              <div
+                className="env-resize-handle env-sw"
+                onPointerDown={(e) => startResizeEnvironment(e, env, "sw")}
+              />
+              <div
+                className="env-resize-handle env-se"
+                onPointerDown={(e) => startResizeEnvironment(e, env, "se")}
+              />
+            </div>
+          ))}
           {sortedNodes.map((node) => (
             <BrowserNodeCard
               key={node.id}
               node={node}
               isSelected={selectedNodeIdSet.has(node.id)}
-              sharedPartition={sharedPartition}
+              partition={getPartitionForEnvironment(node.environmentId, sharedPartition)}
               onFocus={focusNode}
               onClose={closeNode}
               onReload={reloadNode}
@@ -2351,6 +3592,7 @@ function App() {
               onObservedUrlChange={observeNodeUrlChange}
               onStartDrag={startDragNode}
               onLaunchExtension={launchExtensionOnNode}
+              onRegisterWebContentsId={registerNodeWebContentsId}
               onOpenContextMenu={openNodeContextMenu}
             />
           ))}
@@ -2411,6 +3653,65 @@ function App() {
           >
             Inserisci Estensione
           </button>
+        </div>
+      ) : null}
+      {isBatchUrlEditorOpen ? (
+        <div className="batch-modal-overlay" onPointerDown={closeBatchUrlEditor}>
+          <div className="batch-modal-content" onPointerDown={(e) => e.stopPropagation()}>
+            <h3 className="batch-modal-title">Batch Replace URLs</h3>
+            <p className="batch-modal-desc">
+              Trovati segmenti comuni nelle {selectedNodeIds.length} card selezionate. Scegli un segmento da sostituire.
+            </p>
+
+            <div className="batch-modal-suggestions">
+              {findCommonSubstrings(getSelectedNodeUrls().map((u) => u.url)).map((sub) => (
+                <button
+                  key={sub}
+                  className="ghost-btn suggestion-chip"
+                  onClick={() => setBatchUrlFind(sub)}
+                  title={sub}
+                >
+                  {sub.length > 30 ? sub.substring(0, 30) + "..." : sub}
+                </button>
+              ))}
+            </div>
+
+            <div className="batch-modal-form">
+              <label className="batch-modal-label">
+                Testo da cercare e sostituire:
+                <input
+                  className="url-input"
+                  value={batchUrlFind}
+                  onChange={(e) => setBatchUrlFind(e.target.value)}
+                  placeholder="Es. https://qa."
+                />
+              </label>
+              
+              <label className="batch-modal-label">
+                Sostituisci con (nuovo testo):
+                <input
+                  className="url-input"
+                  value={batchUrlReplace}
+                  onChange={(e) => setBatchUrlReplace(e.target.value)}
+                  placeholder="Es. https://enterprise."
+                />
+              </label>
+
+              <div className="batch-modal-actions">
+                <button type="button" className="ghost-btn" onClick={closeBatchUrlEditor}>
+                  Annulla
+                </button>
+                <button
+                  type="button"
+                  className="solid-btn"
+                  disabled={!batchUrlFind}
+                  onClick={applyBatchUrlReplace}
+                >
+                  Applica Sostituzione
+                </button>
+              </div>
+            </div>
+          </div>
         </div>
       ) : null}
     </main>

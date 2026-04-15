@@ -32,6 +32,10 @@ const loadedExtensionsBySession = new Map<
 >();
 let mainWindowRef: BrowserWindow | null = null;
 const extensionPopupWindowRefs = new Set<BrowserWindow>();
+let lastModifierState: { ctrlOrMeta: boolean; shift: boolean } = {
+  ctrlOrMeta: false,
+  shift: false,
+};
 
 type BoardPayload = {
   nodes: unknown[];
@@ -474,6 +478,26 @@ const truncate = (value: string, max = 240): string =>
   value.length > max ? `${value.slice(0, max)}...` : value;
 
 const isHttpLikeUrl = (value: string): boolean => /^https?:\/\//i.test(value);
+const isTabLikeOpenDisposition = (value: string): boolean =>
+  value === "foreground-tab" || value === "background-tab";
+
+const publishModifierStateToRenderer = (
+  nextState: { ctrlOrMeta: boolean; shift: boolean },
+): void => {
+  if (
+    nextState.ctrlOrMeta === lastModifierState.ctrlOrMeta &&
+    nextState.shift === lastModifierState.shift
+  ) {
+    return;
+  }
+
+  lastModifierState = nextState;
+  if (!mainWindowRef || mainWindowRef.isDestroyed()) {
+    return;
+  }
+
+  mainWindowRef.webContents.send("input:modifiers-changed", nextState);
+};
 
 const isInquireRootUrl = (value: string): boolean => {
   try {
@@ -737,9 +761,21 @@ const installWindowOpenHandling = (
     const isDownloadLikeOpen =
       normalizedDisposition === "save-to-disk" || isLikelyExportUrl(url);
 
-    let action: "allow" | "deny-open-external" | "deny-download-trigger";
+    const shouldCreateBoardCard =
+      !openedFromAppUi &&
+      !isDownloadLikeOpen &&
+      isHttpLikeUrl(url) &&
+      isTabLikeOpenDisposition(normalizedDisposition);
+
+    let action:
+      | "allow"
+      | "deny-open-external"
+      | "deny-download-trigger"
+      | "deny-create-board-card";
     if (openedFromAppUi) {
       action = "deny-open-external";
+    } else if (shouldCreateBoardCard) {
+      action = "deny-create-board-card";
     } else if (isDownloadLikeOpen) {
       action = "deny-download-trigger";
     } else {
@@ -761,6 +797,18 @@ const installWindowOpenHandling = (
       if (isHttpLikeUrl(url)) {
         void shell.openExternal(url);
       }
+      return { action: "deny" };
+    }
+
+    if (shouldCreateBoardCard) {
+      if (mainWindowRef && !mainWindowRef.isDestroyed()) {
+        mainWindowRef.webContents.send("board:open-link-in-card", {
+          sourceWebContentsId: webContents.id,
+          url,
+          disposition: normalizedDisposition,
+        });
+      }
+
       return { action: "deny" };
     }
 
@@ -883,6 +931,14 @@ const registerWebContentsLifecycleEvents = (): void => {
 
     attachWebContentsTrace(createdWebContents, sourceLabel);
     installWindowOpenHandling(createdWebContents, sourceLabel);
+
+    createdWebContents.on("before-input-event", (_event, input) => {
+      const nextState = {
+        ctrlOrMeta: Boolean(input.control || input.meta),
+        shift: Boolean(input.shift),
+      };
+      publishModifierStateToRenderer(nextState);
+    });
 
     createdWebContents.on("render-process-gone", (_event, details) => {
       traceDownloadFlow("render-process-gone", {

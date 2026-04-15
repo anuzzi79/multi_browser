@@ -1,5 +1,5 @@
 import type * as React from "react";
-import type { BoardState, BrowserExtension } from "../board-types";
+import type { BoardState, BrowserExtension, Environment } from "../board-types";
 
 type SavedCardSet = {
   id: string;
@@ -58,6 +58,16 @@ type BoardApi = {
       cause: string;
       removed: boolean;
     }) => void,
+  ) => () => void;
+  onOpenLinkInNewCard: (
+    callback: (payload: {
+      sourceWebContentsId: number;
+      url: string;
+      disposition: string;
+    }) => void,
+  ) => () => void;
+  onInputModifiersChanged: (
+    callback: (payload: { ctrlOrMeta: boolean; shift: boolean }) => void,
   ) => () => void;
 };
 
